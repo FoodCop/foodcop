@@ -3,7 +3,7 @@
 import { useEffect, useState } from 'react';
 import dynamic from 'next/dynamic';
 import { ChevronDown, Home, LocateFixed, Map as MapIcon, MapPin } from 'lucide-react';
-import { getGoogleMaps } from '@/types/scout';
+import { geoQuery } from '@/lib/maps/geoClient';
 import type { LocationState } from './useNearbyPlaces';
 
 const LocationPickerModal = dynamic(() => import('@/components/profile/LocationPickerModal'), { ssr: false });
@@ -15,22 +15,6 @@ const LocationPickerModal = dynamic(() => import('@/components/profile/LocationP
 
 // A browser fix this coarse is usually network/IP-based - flag it.
 const APPROX_METERS = 3000;
-
-/** "Bang Rak, Bangkok" for a point (Google Maps JS Geocoder, already loaded app-wide). */
-function reverseLabel(lat: number, lng: number): Promise<string | null> {
-  return new Promise((resolve) => {
-    const google = getGoogleMaps();
-    if (!google?.Geocoder) return resolve(null);
-    new google.Geocoder().geocode({ location: { lat, lng } }, (results: unknown, status: string) => {
-      if (status !== 'OK' || !Array.isArray(results) || !results.length) return resolve(null);
-      const parts = (results[0] as { address_components?: { long_name: string; types: string[] }[] }).address_components ?? [];
-      const pick = (...types: string[]) => parts.find((c) => types.some((t) => c.types.includes(t)))?.long_name;
-      const area = pick('sublocality_level_1', 'sublocality', 'neighborhood');
-      const city = pick('locality', 'postal_town', 'administrative_area_level_2', 'administrative_area_level_1');
-      resolve([area, city].filter((v, i, a) => v && a.indexOf(v) === i).join(', ') || null);
-    });
-  });
-}
 
 export function LocationChip({
   loc,
@@ -54,27 +38,18 @@ export function LocationChip({
   const [named, setNamed] = useState<{ key: string; label: string | null } | null>(null);
   const key = loc.status === 'ready' ? `${loc.lat.toFixed(4)},${loc.lng.toFixed(4)}` : '';
 
+  const lat = loc.status === 'ready' ? loc.lat : null;
+  const lng = loc.status === 'ready' ? loc.lng : null;
+  const supplied = loc.status === 'ready' ? loc.label : undefined;
   useEffect(() => {
-    if (loc.status !== 'ready' || loc.label) return;
-    let cancelled = false;
-    // The Maps script loads async - retry briefly until it's there.
-    let tries = 0;
-    const run = () => {
-      if (cancelled) return;
-      if (!getGoogleMaps()?.Geocoder && tries++ < 10) {
-        window.setTimeout(run, 500);
-        return;
-      }
-      reverseLabel(loc.lat, loc.lng).then((label) => {
-        if (!cancelled) setNamed({ key, label });
-      });
-    };
-    run();
-    return () => {
-      cancelled = true;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [key]);
+    if (lat == null || lng == null || supplied) return;
+    const abort = new AbortController();
+    const timer = window.setTimeout(async () => {
+      const [hit] = await geoQuery({action:'reverse',point:{lat,lng}},abort.signal).catch(()=>[]);
+      if (!abort.signal.aborted) setNamed({key,label:hit?.area ?? null});
+    }, 250);
+    return () => { clearTimeout(timer); abort.abort(); };
+  }, [lat,lng,key,supplied]);
 
   useEffect(() => {
     if (!open) return;
@@ -159,11 +134,9 @@ export function LocationChip({
       initialLat={ready ? loc.lat : null}
       initialLng={ready ? loc.lng : null}
       onClose={() => setPicking(false)}
-      onConfirm={({ lat, lng }) => {
+      onConfirm={({ lat, lng, area }) => {
         setPicking(false);
-        // The chip names the spot itself ("Bang Rak, Bangkok") - a full
-        // address would start with a street number.
-        onPick(lat, lng);
+        onPick(lat, lng, area || lat.toFixed(4)+', '+lng.toFixed(4));
       }}
     />
   );

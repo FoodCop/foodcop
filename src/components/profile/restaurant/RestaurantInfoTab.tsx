@@ -1,6 +1,8 @@
 'use client';
 
 import { useEffect, useState } from 'react';
+import {createClient} from '@/lib/supabase/client';
+import type {DirectoryEntry} from '@/lib/services/restaurantDirectory';
 import Link from 'next/link';
 import { CheckCircle2, Clock, ExternalLink, Footprints, Globe, MapPin, MessageSquare, Navigation, Phone, Sparkles, Star } from 'lucide-react';
 import { useAuth } from '@/components/auth/AuthProvider';
@@ -25,6 +27,13 @@ interface RestaurantInfoTabProps {
 export default function RestaurantInfoTab({ restaurantId, restaurantName, isOwner = false }: RestaurantInfoTabProps) {
   const { loaded, profile, summary } = useRestaurant(restaurantId);
   const status = useOpenStatus(profile);
+  const [branches,setBranches]=useState<Pick<DirectoryEntry,'id'|'name'|'address'|'lat'|'lng'|'rating'|'review_count'|'owner_id'>[]>([]);
+  useEffect(()=>{
+    let live=true;
+    createClient()?.from('directory_discovery').select('id,name,address,lat,lng,rating,review_count,owner_id')
+      .eq('owner_id',restaurantId).then(({data})=>{if(live)setBranches(data??[]);});
+    return ()=>{live=false;};
+  },[restaurantId]);
 
   // Visits FUZO members made here: posts made at the restaurant (client,
   // 2026-10-14; plan Phase 6). Counted by its FUZO id and verified Google place.
@@ -71,6 +80,13 @@ export default function RestaurantInfoTab({ restaurantId, restaurantName, isOwne
 
   return (
     <div className="fz-restaurant-info py-3">
+      {branches.filter(b=>b.owner_id===restaurantId).map(b=>
+        <Link key={b.id} className="d-block p-3 mb-3 rounded-3 border text-dark" href={'/scout?'+new URLSearchParams({
+          listing:b.id,name:b.name,lat:String(b.lat),lng:String(b.lng)
+        })}>
+          <MapPin size={15}/> <strong>{b.address}</strong>
+          <small className="d-block">{b.rating?b.rating+' ★ · ':''}{b.review_count} branch reviews · View photos and location</small>
+        </Link>)}
       {/* Top Tagline & Quick Stats Header */}
       <div className="p-3 mb-4 rounded-3 border" style={{ background: '#fbf7ec', borderColor: '#ece4d0' }}>
         {profile?.tagline && (

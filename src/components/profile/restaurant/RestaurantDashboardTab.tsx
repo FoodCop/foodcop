@@ -1,6 +1,7 @@
 'use client';
 
-import { useMemo, useRef, useState } from 'react';
+import {createClient} from '@/lib/supabase/client';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import { Clock, Copy, Crosshair, Edit3, Images, Loader2, Lock, MapPin, Plus, Search, Store, Trash2, Utensils, X } from 'lucide-react';
 import { patchRestaurant, refreshRestaurant, useOpenStatus, useRestaurant } from '@/lib/hooks/useRestaurant';
@@ -16,7 +17,9 @@ import {
   type RestaurantGalleryPhoto,
   type RestaurantProfile,
 } from '@/lib/services/restaurantService';
-import { PlacesService, type ScoutPlaceRaw } from '@/lib/services/placesService';
+import { directoryPlaces } from '@/lib/services/restaurantDirectory';
+import { searchListings } from '@/lib/services/placesService';
+import type { Venue } from '@/lib/maps/geoProvider';
 import { DAY_LABELS, DEFAULT_DAY, WEEK_ORDER, type DayKey, type WeeklyHours } from '@/lib/restaurant/hours';
 import MenuItemEditor from './MenuItemEditor';
 import LocationPickerModal from '../LocationPickerModal';
@@ -41,7 +44,7 @@ const allTimezones = (): string[] => {
 const splitList = (s: string) => s.split(',').map((x) => x.trim()).filter(Boolean);
 
 // Restaurant Dashboard - owner-only tab on their own restaurant profile.
-// 1. Business details + Google place link + working hours (drives the live
+// 1. Business details + listing search + working hours (drives the live
 //    Open/Closed status everywhere).  2. Menu management (add / edit / delete /
 //    availability) with a live customer preview while editing.
 export default function RestaurantDashboardTab({ restaurantId, restaurantName }: { restaurantId: string; restaurantName: string }) {
@@ -64,6 +67,7 @@ export default function RestaurantDashboardTab({ restaurantId, restaurantName }:
           {error} Until it&apos;s applied, changes here can&apos;t be saved.
         </div>
       )}
+      <OwnerClaims key={restaurantId} business={restaurantId}/>
       <BusinessDetails restaurantId={restaurantId} restaurantName={restaurantName} profile={profile} />
       {/* Business tools wait for document approval (client spec v1, section 8; the
           database refuses menu + gallery changes until then). Basic details stay editable. */}
@@ -89,6 +93,25 @@ export default function RestaurantDashboardTab({ restaurantId, restaurantName }:
 }
 
 // ── 1. Business details + hours ────────────────────────────────────────────
+function OwnerClaims({business}:{business:string}) {
+  const [claims,setClaims]=useState<{id:string;status:string;restaurant_directory:Venue|null}[]>([]);
+  useEffect(()=>{
+    let live=true;
+    createClient()?.from('directory_claims').select('id,status,restaurant_directory(id,name,address,lat,lng)')
+      .eq('business_id',business).order('created_at',{ascending:false}).then(({data})=>{
+        if(live && data)setClaims(data as unknown as typeof claims);
+      });
+    return ()=>{live=false;};
+  },[business]);
+  return <details className="p-3 mb-3 rounded-3 border">
+    <summary>Restaurant ownership claims</summary>
+    <p className="small my-2">Find your branch on <Link href="/scout">Scout</Link> and select “Claim this restaurant” in Overview. FUZO reviews branch ownership and business verification separately.</p>
+    {claims.map(({id,status,restaurant_directory:p})=><div key={id} className="mb-2 small">
+      {p?<Link href={'/scout?'+new URLSearchParams({listing:p.id,name:p.name,lat:String(p.lat),lng:String(p.lng)})}>{p.name} · {p.address}</Link>:'Unavailable branch'} · {status}
+    </div>)}
+  </details>;
+}
+
 function BusinessDetails({ restaurantId, restaurantName, profile }: { restaurantId: string; restaurantName: string; profile: RestaurantProfile | null }) {
   const [form, setForm] = useState(() => toForm(profile));
   const [saving, setSaving] = useState(false);
@@ -168,20 +191,18 @@ function BusinessDetails({ restaurantId, restaurantName, profile }: { restaurant
           onPick={(place) =>
             setForm((f) => ({
               ...f,
-              place_id: place.place_id ?? null,
+              place_id: null,
               place_name: place.name,
-              address: f.address || place.formatted_address || place.vicinity || '',
-              phone: f.phone || place.formatted_phone_number || '',
-              website: f.website || place.website || '',
-              lat: f.lat ?? place.geometry?.location?.lat ?? null,
-              lng: f.lng ?? place.geometry?.location?.lng ?? null,
+              address: place.address || f.address,
+              lat: place.lat,
+              lng: place.lng,
             }))
           }
           onClear={() => setForm((f) => ({ ...f, place_id: null, place_name: null }))}
           defaultQuery={restaurantName}
         />
 
-        {/* Map location - what puts the restaurant on Scout (even if it isn't on Google). */}
+        {/* Map location - what puts the restaurant on Scout. */}
         <div className="p-3 rounded-3 border mt-3" style={{ background: '#fbf7ec', borderColor: '#ece4d0' }}>
           <div className="d-flex align-items-center justify-content-between gap-2 flex-wrap">
             <div>
@@ -205,7 +226,7 @@ function BusinessDetails({ restaurantId, restaurantName, profile }: { restaurant
             initialLng={form.lng}
             onClose={() => setPickingLocation(false)}
             onConfirm={async ({ lat, lng, address }) => {
-              setForm((f) => ({ ...f, lat, lng, address: f.address || (/^-?\d/.test(address) ? '' : address) }));
+              setForm((f) => ({ ...f, lat, lng, address: f.address || (/^-?\d+(?:\.\d+)?,\s*-?\d+(?:\.\d+)?$/.test(address) ? '' : address) }));
               setPickingLocation(false);
               // Save the pin right away - choosing a spot on the map should stick
               // without also having to press "Save details & hours".
@@ -507,10 +528,11 @@ function toForm(p: RestaurantProfile | null) {
   };
 }
 
-/** Link the restaurant to its Google place - that's how customers' posts get tagged to it. */
-function PlaceLinker({ placeName, onPick, onClear, defaultQuery }: { placeName: string | null; onPick: (p: ScoutPlaceRaw) => void; onClear: () => void; defaultQuery: string }) {
+/** Choose a location without assigning ownership of an external listing. */
+function PlaceLinker({ placeName, onPick, onClear, defaultQuery }: { placeName: string | null; onPick: (p: Venue) => void; onClear: () => void; defaultQuery: string }) {
   const [query, setQuery] = useState(defaultQuery);
-  const [results, setResults] = useState<ScoutPlaceRaw[] | null>(null);
+  const [results, setResults] = useState<Venue[] | null>(null);
+  const [error,setError] = useState<string>();
   const [searching, setSearching] = useState(false);
 
   const search = async () => {
@@ -524,42 +546,46 @@ function PlaceLinker({ placeName, onPick, onClear, defaultQuery }: { placeName: 
         { timeout: 4000 },
       );
     });
-    const res = await PlacesService.searchByText(query, coords.lat, coords.lng);
-    setResults(res.data?.results?.slice(0, 5) ?? []);
+    const point = coords.lat || coords.lng ? coords : null;
+    const local = await directoryPlaces(point,50000,query.trim());
+    const res = local.length ? {places:local,error:undefined} : await searchListings(point,50000,query.trim());
+    setError(res.error);
+    setResults(res.places.slice(0,5));
     setSearching(false);
   };
 
   return (
     <div className="p-3 rounded-3 border" style={{ background: '#fbf7ec', borderColor: '#ece4d0' }}>
       <div className="fw-bold text-dark d-flex align-items-center gap-2 mb-1">
-        <MapPin size={15} className="text-danger" /> Google listing
+        <MapPin size={15} className="text-danger" /> Restaurant listing
       </div>
       {placeName ? (
         <div className="d-flex align-items-center justify-content-between gap-2">
           <span className="small">
-            Linked to <strong>{placeName}</strong>. Customer posts at this place appear in Mentions &amp; Tags. FUZO checks that you own this listing before your details replace Google&apos;s on the map.
+            Selected <strong>{placeName}</strong>. Check your address and map pin before saving.
           </span>
           <button type="button" className="btn btn-sm btn-outline-secondary rounded-pill" onClick={onClear}>Change</button>
         </div>
       ) : (
         <>
-          <div className="small text-muted mb-2">Link your place so customers&apos; posts there show up in Mentions &amp; Tags.</div>
+          <div className="small text-muted mb-2">Find your restaurant to fill in its address and map location.</div>
           <div className="d-flex gap-2">
-            <input className="form-control form-control-sm" value={query} onChange={(e) => setQuery(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && search()} placeholder="Restaurant name and city" />
+            <input className="form-control form-control-sm" value={query} onChange={(e) => setQuery(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && search()} placeholder="Restaurant name" />
             <button type="button" className="btn btn-sm btn-dark rounded-pill px-3 d-flex align-items-center gap-1" onClick={search} disabled={searching}>
               {searching ? <Loader2 size={14} className="scout-spin" /> : <Search size={14} />} Find
             </button>
           </div>
+          {results?.some(p=>p.id.startsWith('toronto:')) ? <small className="text-muted"><a href="https://open.toronto.ca/open-data-license/">Contains information licensed under the Open Government Licence – Toronto.</a></small> : !!results?.length && <small><a href="https://www.geoapify.com/">Powered by Geoapify</a> · © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a></small>}
           {results && (
             <ul className="list-group mt-2">
-              {results.length === 0 && <li className="list-group-item small text-muted">No matches - try adding the city.</li>}
+              {results.length === 0 && <li className="list-group-item small text-muted">{error || 'No matches. Try the restaurant name or set the pin below.'}</li>}
               {results.map((r) => (
-                <li key={r.place_id ?? r.name} className="list-group-item list-group-item-action d-flex justify-content-between align-items-center gap-2" role="button" onClick={() => onPick(r)}>
+                <li key={r.id} className="list-group-item list-group-item-action d-flex justify-content-between align-items-center gap-2" role="button" onClick={() => onPick(r)}>
                   <span className="small">
                     <strong>{r.name}</strong>
-                    <span className="text-muted d-block">{r.formatted_address || r.vicinity}</span>
+                    <span className="text-muted d-block">{r.address}</span>
                   </span>
-                  <span className="badge bg-warning text-dark">Link</span>
+                  <span className="badge bg-warning text-dark">Select</span>
                 </li>
               ))}
             </ul>

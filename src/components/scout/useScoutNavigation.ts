@@ -66,17 +66,10 @@ function locateOnRoute(r: DirRoute, geo: RouteGeo, p: LatLng): { along: number; 
   return best;
 }
 
-type MapsOverlay = { setMap: (map: unknown) => void; setPosition?: (p: LatLng) => void };
-type MapsApi = { Marker: new (opts: object) => MapsOverlay; SymbolPath: { CIRCLE: number } };
-type Listener = { remove: () => void };
-type MapLike = {
-  panTo: (p: LatLng) => void;
-  setZoom: (z: number) => void;
-  addListener: (event: string, fn: () => void) => Listener;
-};
+import type { FreeMap } from '@/lib/maps/freeMap';
+import type { Marker, Subscription } from 'maplibre-gl';
 type WakeLock = { release: () => Promise<void> };
 
-const mapsApi = () => (window as unknown as { google?: { maps?: MapsApi } }).google?.maps ?? null;
 const firstLine = (text: string) => text.split('\n')[0];
 /** What to do at the end of step i: the next step's instruction, or arrive. */
 const nextAction = (r: DirRoute, i: number, destName: string) => (r.steps[i + 1] ? firstLine(r.steps[i + 1].text) : `Arrive at ${destName}`);
@@ -88,7 +81,7 @@ export function useScoutNavigation({
   onReroute,
 }: {
   route: DirRoute | null;
-  mapRef: RefObject<unknown>;
+  mapRef: RefObject<FreeMap | null>;
   destName: string;
   onReroute: (pos: LatLng) => void;
 }) {
@@ -101,8 +94,8 @@ export function useScoutNavigation({
   const [gpsError, setGpsError] = useState(false);
 
   const watchId = useRef<number | null>(null);
-  const marker = useRef<MapsOverlay | null>(null);
-  const dragListener = useRef<Listener | null>(null);
+  const marker = useRef<Marker | null>(null);
+  const dragListener = useRef<Subscription | null>(null);
   const wakeLock = useRef<WakeLock | null>(null);
   const offFixes = useRef(0);
   const lastReroute = useRef(0);
@@ -136,19 +129,11 @@ export function useScoutNavigation({
       setGpsError(false);
       const { route: r, geo: rg, stepIndex: i, arrived: done, following: follow } = live.current;
 
-      const map = mapRef.current as MapLike | null;
-      const g = mapsApi();
-      if (g && map) {
-        if (!marker.current) {
-          marker.current = new g.Marker({
-            position: here,
-            map,
-            zIndex: 2000,
-            title: 'You',
-            icon: { path: g.SymbolPath.CIRCLE, scale: 9, fillColor: '#2f7de1', fillOpacity: 1, strokeColor: '#ffffff', strokeWeight: 3 },
-          });
-        } else marker.current.setPosition?.(here);
-        if (follow) map.panTo(here);
+      const controller = mapRef.current;
+      if (controller) {
+        if (!marker.current) marker.current = controller.addMarker(here, {color:'#2f7de1'});
+        else marker.current.setLngLat(here);
+        if (follow) controller.map.panTo(here);
       }
 
       if (!r || !rg || done) return;
@@ -187,9 +172,9 @@ export function useScoutNavigation({
   const stopWatching = useCallback(() => {
     if (watchId.current !== null) navigator.geolocation.clearWatch(watchId.current);
     watchId.current = null;
-    marker.current?.setMap(null);
+    marker.current?.remove();
     marker.current = null;
-    dragListener.current?.remove();
+    dragListener.current?.unsubscribe();
     dragListener.current = null;
     wakeLock.current?.release().catch(() => {});
     wakeLock.current = null;
@@ -207,11 +192,11 @@ export function useScoutNavigation({
     setFollowing(true);
     offFixes.current = 0;
 
-    const map = mapRef.current as MapLike | null;
+    const map = mapRef.current?.map;
     if (map) {
       map.setZoom(17);
       // Dragging the map stops following until "Re-centre".
-      dragListener.current = map.addListener('dragstart', () => setFollowing(false));
+      dragListener.current = map.on('dragstart', () => setFollowing(false));
     }
     watchId.current = navigator.geolocation.watchPosition(onPosition, () => setGpsError(true), {
       enableHighAccuracy: true,
@@ -231,7 +216,7 @@ export function useScoutNavigation({
 
   const recenter = useCallback(() => {
     setFollowing(true);
-    const map = mapRef.current as MapLike | null;
+    const map = mapRef.current?.map;
     if (map && pos) {
       map.panTo(pos);
       map.setZoom(17);

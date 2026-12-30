@@ -88,7 +88,7 @@ export function ScoutDirectionsPanel(props: Props) {
   const googleHref =
     target &&
     googleDirectionsUrl(target, {
-      origin: from.kind === 'gps' ? gps ?? undefined : from.kind === 'point' ? { lat: from.lat, lng: from.lng } : { name: from.name, placeId: from.placeId },
+      origin: from.kind === 'gps' ? gps ?? undefined : { lat: from.lat, lng: from.lng },
       mode,
       navigate: true,
     });
@@ -156,7 +156,7 @@ export function ScoutDirectionsPanel(props: Props) {
               onPickOnMap('from');
             }}
             onPick={(s) => {
-              onFromChange(s ? { kind: 'place', name: s.text, placeId: s.placeId } : { kind: 'gps' });
+              onFromChange(s ? { kind: 'point', name: s.text, lat:s.lat, lng:s.lng } : { kind: 'gps' });
               setEditing(null);
             }}
           />
@@ -174,7 +174,7 @@ export function ScoutDirectionsPanel(props: Props) {
             }}
             onPick={(s) => {
               if (!s) return;
-              onTargetChange({ name: s.text, placeId: s.placeId });
+              onTargetChange({ name:s.text, lat:s.lat, lng:s.lng });
               setEditing(null);
             }}
           />
@@ -220,6 +220,9 @@ export function ScoutDirectionsPanel(props: Props) {
         {status.status === 'error' && (
           <div className="scout-dir__problem">
             <p>{status.message}</p>
+            {googleHref && <a href={googleHref} target="_blank" rel="noopener noreferrer" className="scout-dir__btn">
+              <ExternalLink size={16} /> Open in Google Maps
+            </a>}
             <button type="button" className="scout-dir__btn" onClick={onRetry}>
               <RefreshCw size={16} /> Retry
             </button>
@@ -275,7 +278,7 @@ export function ScoutDirectionsPanel(props: Props) {
                       <li key={p.id}>
                         <button type="button" className="scout-dir__spot" onClick={() => onSelectPlace(p)}>
                           <span className="scout-dir__spot-photo">
-                            {p.img ? <img src={p.img} alt="" loading="lazy" /> : <span className="scout-dir__spot-noimg" aria-hidden="true"><Utensils size={18} /></span>}
+                            {p.img && !p.illustrative ? <img src={p.img} alt="" loading="lazy" /> : <span className="scout-dir__spot-noimg" aria-hidden="true"><Utensils size={18} /></span>}
                             <SourceBadge origin={placeOrigin(p)} className="scout-dir__spot-badge" />
                           </span>
                           <span className="scout-dir__spot-text">

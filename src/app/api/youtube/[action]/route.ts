@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import { guardGoogle } from '@/lib/google/guard';
 
-// Server-side YouTube Data API v3 proxy. Mirrors /api/places/[action] and
+// Server-side YouTube Data API v3 proxy. Mirrors
 // /api/gemini - a direct Next.js Route Handler using a server-only env var
 // (YOUTUBE_API_KEY, already present in .env), not a Supabase Edge Function.
 // Replaces the youtube-proxy Edge Function reference in youtubeService.ts,

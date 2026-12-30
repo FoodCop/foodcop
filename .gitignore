@@ -57,3 +57,6 @@ next-env.d.ts
 
 # throwaway Playwright verification scripts (contain demo credentials)
 *.tmp.mjs
+
+# Local Toronto source snapshots
+/scripts/directory/cache/

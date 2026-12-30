@@ -4,8 +4,7 @@
 // tag on top for a real offer. Places that would overlap on screen at the
 // current zoom are grouped into one pill; zooming in splits them apart.
 //
-// Markers are HTML elements drawn through a google.maps.OverlayView (not
-// image icons), so they use the app's fonts/shadows and stay crisp.
+// MapLibre positions the outer marker. The inner pill retains Scout styling.
 
 import type { ScoutPlace } from '@/types/scout';
 
@@ -94,54 +93,4 @@ export function buildPinElement(group: PinGroup, opts: { isFuzo: boolean; tag?: 
     </button>
     ${label}`;
   return el;
-}
-
-type MapsNS = {
-  OverlayView: new () => {
-    setMap: (map: unknown) => void;
-    getPanes: () => { overlayMouseTarget: HTMLElement } | null;
-    getProjection: () => { fromLatLngToDivPixel: (ll: unknown) => { x: number; y: number } | null } | null;
-  };
-  LatLng: new (lat: number, lng: number) => unknown;
-};
-
-/**
- * Place an HTML element on the map at a lat/lng. Returns an object with
- * setMap(null) for cleanup, matching the google.maps.Marker API the rest of
- * Scout already uses for teardown.
- */
-export function createHtmlMarker(
-  maps: unknown,
-  map: unknown,
-  position: { lat: number; lng: number },
-  element: HTMLElement,
-  onClick: () => void,
-  zIndex = 1,
-): { setMap: (m: unknown) => void } {
-  const ns = maps as MapsNS;
-  element.style.position = 'absolute';
-  element.style.zIndex = String(zIndex);
-  element.addEventListener('click', (e) => {
-    e.stopPropagation();
-    onClick();
-  });
-
-  class HtmlMarker extends ns.OverlayView {
-    onAdd() {
-      this.getPanes()?.overlayMouseTarget.appendChild(element);
-    }
-    draw() {
-      const point = this.getProjection()?.fromLatLngToDivPixel(new ns.LatLng(position.lat, position.lng));
-      if (!point) return;
-      element.style.left = `${point.x}px`;
-      element.style.top = `${point.y}px`;
-    }
-    onRemove() {
-      element.remove();
-    }
-  }
-
-  const overlay = new HtmlMarker();
-  overlay.setMap(map);
-  return { setMap: (m: unknown) => overlay.setMap(m) };
 }

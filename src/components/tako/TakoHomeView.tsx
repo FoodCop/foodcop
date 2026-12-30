@@ -8,8 +8,8 @@ import AppDock from '@/components/nav/AppDock';
 import TakoAssistant from '@/components/tako/TakoAssistant';
 import { ScoutAddPinModal } from '@/components/scout/ScoutAddPinModal';
 import { VideoPlayerModal } from '@/components/ui/VideoPlayerModal';
-import { UserSettingsService, DEFAULT_USER_SETTINGS, type UserSettings } from '@/lib/services/userSettingsService';
-import { aggregateForUser, getOnboardingPrefs, pickTopCuisine, getSuggestedVideos, type SuggestedVideo } from '@/lib/services/recommendationService';
+import {useRestaurantTaste} from '@/lib/hooks/useRestaurantTaste';
+import { aggregateForUser, pickTopCuisine, getSuggestedVideos, type SuggestedVideo } from '@/lib/services/recommendationService';
 import { Rail, SkeletonCards } from '@/components/dashboard/Rail';
 import DashPlaceCard from '@/components/dashboard/DashPlaceCard';
 import { NearbyCities } from '@/components/dashboard/NearbyCities';
@@ -22,15 +22,15 @@ import FinishProfileCard from '@/components/onboarding/FinishProfileCard';
 // Out / Cook / Explore and the chat; TakoAssistant variant="page") with what
 // used to be Home's "For you" underneath: Explore cities / countries,
 // Recommended Restaurants and Watch & Cook.
-// Everything here is FUZO's own data; Google is only called by "Show more
+// Everything here is FUZO's own data; Geoapify is only called by "Show more
 // nearby" (docs/GOOGLE_COST_PLAN.md). Styles: _tako-home.scss.
 
 export default function TakoHomeView() {
   const { user } = useAuth();
 
-  const [tasteLoaded, setTasteLoaded] = useState(false);
+  const {taste,settings,ready:tasteLoaded}=useRestaurantTaste(user?.id);
+  const [showTrends,setShowTrends]=useState(false);
   const [topCuisine, setTopCuisine] = useState<string | undefined>(undefined);
-  const [settings, setSettings] = useState<UserSettings>(DEFAULT_USER_SETTINGS);
   const [dnaLuxury, setDnaLuxury] = useState<number | undefined>(undefined);
   const [videos, setVideos] = useState<SuggestedVideo[]>([]);
   const [loadingVideos, setLoadingVideos] = useState(true);
@@ -43,25 +43,19 @@ export default function TakoHomeView() {
 
   // Taste aggregate + videos - keyed off the user's own data, no location needed.
   useEffect(() => {
-    if (!user) return;
+    if (!user || !tasteLoaded) return;
     let cancelled = false;
 
     (async () => {
-      const settingsResult = await UserSettingsService.get();
-      const userSettings = settingsResult.success && settingsResult.data ? settingsResult.data : DEFAULT_USER_SETTINGS;
-      if (cancelled) return;
-      setSettings(userSettings);
-
       const supabase = createClient();
-      if (supabase) {
+      if (supabase && settings.useActivityForMl) {
         const { data: taste } = await supabase.from('taste_profiles').select('dna_scores').eq('user_id', user.id).maybeSingle();
         if (!cancelled && taste?.dna_scores) setDnaLuxury(taste.dna_scores.luxury);
       }
 
-      const [aggregateResult, prefs] = await Promise.all([aggregateForUser(user.id, userSettings.useActivityForMl), getOnboardingPrefs(user.id)]);
+      const aggregateResult=await aggregateForUser(user.id,settings.useActivityForMl);
       if (cancelled) return;
-      setTasteLoaded(true);
-      const cuisine = pickTopCuisine(aggregateResult, prefs.cuisines);
+      const cuisine = pickTopCuisine(aggregateResult, taste.preferences);
       setTopCuisine(cuisine);
 
       const videoResults = await getSuggestedVideos(cuisine);
@@ -74,7 +68,7 @@ export default function TakoHomeView() {
     return () => {
       cancelled = true;
     };
-  }, [user]);
+  }, [user,settings,taste,tasteLoaded]);
 
   // Business profiles get nudged to pin their own place (grows FUZO's local dataset).
   useEffect(() => {
@@ -107,34 +101,38 @@ export default function TakoHomeView() {
     };
   }, [user]);
 
-  // Restaurants (FUZO first; Google only on "Show more nearby") near the user's GPS location or saved home area.
-  const { loc, recommended, retryGps, setPickedLocation, chooseHomeArea, googleOn, googleLoading, googleError, showGoogle } = useNearbyPlaces({
+  // Restaurants (FUZO first; Geoapify only on "Show more nearby") near the user's GPS location or saved home area.
+  const { loc, recommended, trending, retryGps, setPickedLocation, chooseHomeArea, nearbyOn, nearbyLoading, nearbyError, showNearby } = useNearbyPlaces({
     enabled: tasteLoaded,
-    topCuisine,
+    taste,
     radiusKm: settings.discoveryRadiusKm,
     hiddenGems: settings.showHiddenGems,
-    luxury: dnaLuxury,
+    luxury: settings.useActivityForMl ? dnaLuxury : undefined,
   });
 
-  // Google search costs money, so it only runs when someone asks for it.
+  // Geoapify search costs money, so it only runs when someone asks for it.
   const moreNearby = (
-    <button type="button" className="fz-dash-rail__more" onClick={showGoogle} disabled={googleLoading}>
-      {googleLoading ? <Loader2 size={14} className="scout-spin" aria-hidden="true" /> : <Search size={14} aria-hidden="true" />} Show more nearby
+    <button type="button" className="fz-dash-rail__more" onClick={showNearby} disabled={nearbyLoading}>
+      {nearbyLoading ? <Loader2 size={14} className="scout-spin" aria-hidden="true" /> : <Search size={14} aria-hidden="true" />} Show more nearby
     </button>
   );
 
+  const trendsVisible=showTrends && trending.length>0;
+  const visible=trendsVisible?trending:recommended;
+  const subtitle=taste.preferences.length ? 'Picked for '+taste.preferences.slice(0,3).join(', ') :
+    taste.history.size?'Based on your FUZO activity':'Near you';
   const restaurants = () => {
     if (loc.status === 'unavailable') return <div className="fz-dash-notice">Set your location to see restaurants near you.</div>;
     if (recommended === null) return <SkeletonCards />;
     if (recommended.length === 0) {
       return (
         <div className="fz-dash-notice">
-          <span>{googleOn ? 'No restaurants found nearby yet - try a bigger discovery radius in Settings.' : 'No FUZO restaurants near you yet.'}</span>
-          {!googleOn && <div className="fz-dash-notice__actions">{moreNearby}</div>}
+          <span>{nearbyOn ? 'No restaurants found nearby yet - try a bigger discovery radius in Settings.' : 'No FUZO restaurants near you yet.'}</span>
+          {!nearbyOn && <div className="fz-dash-notice__actions">{moreNearby}</div>}
         </div>
       );
     }
-    return recommended.map((p) => <DashPlaceCard key={p.key} place={p} lens="match" />);
+    return (visible??[]).map((p) => <DashPlaceCard key={p.key} place={p} lens="match" />);
   };
 
   const extras = user ? (
@@ -151,17 +149,23 @@ export default function TakoHomeView() {
       />
 
       <Rail
-        title="Recommended Restaurants"
-        sub={topCuisine ? `Picked for your love of ${topCuisine}` : 'Picked for you'}
+        key={trendsVisible?'trends':'recommended'}
+        title={trendsVisible?'Trending Nearby':'Recommended Restaurants'}
+        sub={<>{trendsVisible?'Growing this week':subtitle}
+          {trending.length>0 && <> · <button type="button" className="btn btn-link p-0 text-reset align-baseline" style={{font:'inherit'}}
+            onClick={()=>setShowTrends(!trendsVisible)}>{trendsVisible?'For you':'Trending nearby'}</button></>}
+        </>}
         link={{ href: '/scout', label: 'Scout' }}
-        previews={(recommended ?? []).map((p) => p.image)}
-        extraAction={!googleOn && recommended && recommended.length > 0 && loc.status === 'ready' ? moreNearby : undefined}
+        previews={(visible ?? []).map((p) => p.illustrative ? undefined : p.image)}
+        extraAction={!trendsVisible && !nearbyOn && recommended && recommended.length > 0 && loc.status === 'ready' ? moreNearby : undefined}
       >
         {restaurants()}
       </Rail>
-      {googleError && (
+      {recommended?.some(p=>p.key.startsWith('toronto:')) && <small className="text-muted"><a href="https://open.toronto.ca/open-data-license/">Contains information licensed under the Open Government Licence – Toronto.</a> · © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a></small>}
+      {nearbyOn && <small className="text-muted"><a href="https://www.geoapify.com/">Powered by Geoapify</a> · © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a></small>}
+      {nearbyError && (
         <p className="fz-dash-rail__error" role="status">
-          {googleError}
+          {nearbyError}
         </p>
       )}
 

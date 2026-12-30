@@ -38,8 +38,6 @@ export interface BranchInput {
   lat: number | null;
   lng: number | null;
   addressPublic: boolean;
-  /** Google place of this location, if picked from search. */
-  placeId?: string | null;
   placeName?: string | null;
 }
 
@@ -214,11 +212,7 @@ export const BusinessOnboardingService = {
         : await supabase.from('business_branches').insert(row);
       if (error) return fail(error.message);
     }
-    // The main location's Google place links the profile to its Google listing (Scout).
-    const main = branches.find((b) => b.isMain);
-    if (main?.placeId) {
-      await supabase.from('restaurant_profiles').update({ place_id: main.placeId, updated_at: now() }).eq('user_id', user.id);
-    }
+    // The branch trigger updates the public map pin. Leave prior verified links untouched.
     return { success: true };
   },
 

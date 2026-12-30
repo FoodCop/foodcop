@@ -3,7 +3,6 @@
 import React, { useState, useRef, useCallback } from 'react';
 import { Star, ChevronRight, ChevronUp, Loader2, Plus, Utensils, X } from 'lucide-react';
 import type { ScoutPlace, ScoutFilter } from '@/types/scout';
-import { getMatchPercentage } from '@/lib/scout/scoutLogic';
 import { SourceBadge, placeOrigin } from './SourceBadge';
 
 interface ScoutDiscoveryPanelProps {
@@ -11,7 +10,7 @@ interface ScoutDiscoveryPanelProps {
   onPlaceSelect: (place: ScoutPlace) => void;
   filter: ScoutFilter;
   onFilterChange: (filter: ScoutFilter) => void;
-  /** Google has another page for the last search. */
+  /** The last nearby search returned a full page. */
   canLoadMore?: boolean;
   loadingMore?: boolean;
   onLoadMore?: () => void;
@@ -26,6 +25,7 @@ interface ScoutDiscoveryPanelProps {
 }
 
 const SOURCE_LABELS: Record<string, string> = {
+  nearby: 'Nearby',
   google: 'Nearby',
   fuzo: 'FUZO',
   saved: 'Saved',
@@ -44,6 +44,7 @@ export const ScoutDiscoveryPanel = ({
   sourceLabel,
   onClearSource,
 }: ScoutDiscoveryPanelProps) => {
+  const [limit,setLimit]=useState(50);
   const [isExpanded, setIsExpanded] = useState(false);
   // Open the mobile sheet when the legend asks (adjust-state-on-prop-change).
   const [seenSignal, setSeenSignal] = useState(openSignal);
@@ -124,7 +125,9 @@ export const ScoutDiscoveryPanel = ({
     />
   );
 
-  const loadMore = canLoadMore && sourceLabel === undefined ? (
+  const loadMore = places.length>limit ? (
+    <button type="button" className="scout-panel__more" onClick={()=>setLimit(limit+50)}>Load more places</button>
+  ) : canLoadMore && sourceLabel === undefined ? (
     <button type="button" className="scout-panel__more" onClick={onLoadMore} disabled={loadingMore}>
       {loadingMore ? <Loader2 size={15} className="scout-spin" aria-hidden="true" /> : <Plus size={15} aria-hidden="true" />} Load more places
     </button>
@@ -178,7 +181,7 @@ export const ScoutDiscoveryPanel = ({
           {places.length === 0 ? (
             <div className="scout-panel__empty">{emptyText}</div>
           ) : (
-            places.map((place) => (
+            places.slice(0,limit).map((place) => (
               <PlaceCard key={place.id} place={place} onSelect={onPlaceSelect} />
             ))
           )}
@@ -202,7 +205,7 @@ export const ScoutDiscoveryPanel = ({
           {places.length === 0 ? (
             <div className="scout-panel__empty">{emptyText}</div>
           ) : (
-            places.map((place) => (
+            places.slice(0,limit).map((place) => (
               <PlaceCard key={place.id} place={place} onSelect={onPlaceSelect} />
             ))
           )}
@@ -217,7 +220,7 @@ export const ScoutDiscoveryPanel = ({
 
 const PlaceCard = ({ place, onSelect }: { place: ScoutPlace; onSelect: (p: ScoutPlace) => void }) => {
   const source = place.markerSource || 'google';
-  const sourceLabel = SOURCE_LABELS[source] || 'Nearby';
+  const sourceLabel = place.illustrative ? 'Illustrative photo' : /^(directory:|toronto:)/.test(place.id) ? 'FUZO directory' : SOURCE_LABELS[source] || 'Nearby';
 
   return (
     <button onClick={() => onSelect(place)} className="scout-place-card">
@@ -226,9 +229,9 @@ const PlaceCard = ({ place, onSelect }: { place: ScoutPlace; onSelect: (p: Scout
         {place.img ? (
           <img
             src={place.img}
-            alt={place.name}
+            alt={place.illustrative?'Illustrative food photo':place.name}
             loading="lazy"
-            onError={(e) => { (e.target as HTMLImageElement).src = 'https://images.unsplash.com/photo-1517248135467-4c7edcad34c4?auto=format&fit=crop&q=80&w=200'; }}
+            onError={e=>{e.currentTarget.hidden=true;}}
           />
         ) : (
           <span className="scout-place-card__noimg" aria-hidden="true"><Utensils size={18} /></span>
@@ -238,7 +241,7 @@ const PlaceCard = ({ place, onSelect }: { place: ScoutPlace; onSelect: (p: Scout
       <div className="scout-place-card__body">
         <div className="scout-place-card__source">
           <span className={`scout-legend__dot scout-legend__dot--${source}`} />
-          <span>{sourceLabel}</span>
+          <span>{sourceLabel}{place.trending?' · Trending':''}</span>
         </div>
         <p className="scout-place-card__name">{place.name}</p>
         <p className="scout-place-card__cat">{place.cat}</p>
@@ -252,7 +255,7 @@ const PlaceCard = ({ place, onSelect }: { place: ScoutPlace; onSelect: (p: Scout
             <span>New</span>
           )}
           {place.distanceText && <span>· {place.distanceText}</span>}
-          <span className="scout-place-card__match">{getMatchPercentage(place)}%</span>
+          {place.matchPercentage!=null && <span className="scout-place-card__match" title="Discovery score based on distance, taste and FUZO activity">{place.matchPercentage}%</span>}
         </div>
       </div>
       <ChevronRight size={14} style={{ color: '#d6d3d1', flexShrink: 0 }} />

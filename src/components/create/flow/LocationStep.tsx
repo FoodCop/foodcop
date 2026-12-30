@@ -3,19 +3,9 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { Camera, Crosshair, Loader2, MapPin, Navigation, Search, Store, X } from 'lucide-react';
 import LocationPickerModal from '@/components/profile/LocationPickerModal';
-import { PlacesService, type ScoutPlaceRaw } from '@/lib/services/placesService';
-import { RestaurantService } from '@/lib/services/restaurantService';
-import { CommunityPlacesService, namesMatch, type CommunityPlace } from '@/lib/services/communityPlacesService';
+import { searchPostPlaces } from '@/lib/services/postPlaces';
 import type { PostPlace } from '@/lib/services/postService';
 import type { GpsPoint } from '@/lib/utils/exifGps';
-import { googleMessage } from '@/lib/google/limits';
-
-// Where a post was taken (Create flow; client, 2026-10-14: "search for a
-// place using Scout, or drop a map pin"). Used by Vibe, Food and Restaurant
-// posts. Search uses FUZO's Places proxy (/api/places); "Near me" lists the
-// places around the user; "Drop a pin" opens the map picker. A Google place
-// that a verified FUZO restaurant owns is linked to that restaurant.
-
 interface LocationStepProps {
   value: PostPlace | null;
   onChange: (place: PostPlace | null) => void;
@@ -30,15 +20,6 @@ interface LocationStepProps {
 }
 
 type Status = 'idle' | 'searching' | 'locating' | 'error';
-
-const toPlace = (r: ScoutPlaceRaw): PostPlace | null => {
-  const lat = r.geometry?.location?.lat;
-  const lng = r.geometry?.location?.lng;
-  if (typeof lat !== 'number' || typeof lng !== 'number') return null;
-  return { placeId: r.place_id ?? null, name: r.name, address: r.formatted_address || r.vicinity || null, lat, lng };
-};
-
-const fromCommunity = (c: CommunityPlace): PostPlace => ({ communityPlaceId: c.id, name: c.name, address: c.address, lat: c.lat, lng: c.lng });
 
 const getPosition = () =>
   new Promise<{ lat: number; lng: number } | null>((resolve) => {
@@ -78,22 +59,17 @@ export function LocationStep({ value, onChange, label = 'Location', photoSpot = 
     if (!photoSpot) return;
     const spot = photoSpot;
     setPhotoAsk({ spot, places: null });
-    const res = await PlacesService.searchNearby(spot.lat, spot.lng, 150);
-    const places = (res.data?.results ?? []).map(toPlace).filter((p): p is PostPlace => !!p).slice(0, 5);
-    setPhotoAsk((cur) => (cur?.spot === spot ? { spot, places, message: res.success ? undefined : googleMessage(res.code, "We couldn't search there right now.") } : cur));
+    const {places,error} = await searchPostPlaces(spot,150);
+    setPhotoAsk(cur => cur?.spot === spot ? {spot,places:places.slice(0,5),message:error} : cur);
   };
 
-  const choose = async (place: PostPlace) => {
+  const choose = (place: PostPlace) => {
+    seq.current++;
     setResults([]);
     setQuery('');
+    setStatus('idle');
     setMessage(null);
     onChange(place);
-    // Link to the FUZO restaurant that owns this Google place (verified links only).
-    if (place.placeId) {
-      const res = await RestaurantService.findByPlaceIds([place.placeId]);
-      const link = res.success ? res.data?.get(place.placeId) : undefined;
-      if (link) onChange({ ...place, restaurantId: link.restaurantId, name: link.name || place.name });
-    }
   };
 
   const search = async () => {
@@ -102,20 +78,11 @@ export function LocationStep({ value, onChange, label = 'Location', photoSpot = 
     const id = ++seq.current;
     setStatus('searching');
     setMessage(null);
-    const near = here.current ?? { lat: 0, lng: 0 };
-    // Google allows a 50 km bias at most; without a position the name decides.
-    const [res, community] = await Promise.all([
-      PlacesService.searchByText(text, near.lat, near.lng, 50000),
-      here.current ? CommunityPlacesService.listInArea(here.current, 50000) : Promise.resolve([]),
-    ]);
+    const {places,error} = await searchPostPlaces(here.current,50000,text);
     if (id !== seq.current) return;
-    const places = [
-      ...community.filter((c) => namesMatch(text, c.name) || c.name.toLowerCase().includes(text.toLowerCase())).slice(0, 3).map(fromCommunity),
-      ...(res.data?.results ?? []).map(toPlace).filter((p): p is PostPlace => !!p),
-    ].slice(0, 8);
     setResults(places);
     setStatus('idle');
-    if (!res.success && places.length === 0) setMessage(googleMessage(res.code, allowPin ? "Search isn't working right now. Try dropping a pin instead." : "Search isn't working right now. Please try again."));
+    if (error) setMessage(error + (allowPin ? ' Try dropping a pin instead.' : ''));
     else if (places.length === 0) setMessage(allowPin ? 'No places found. Try another name, or drop a pin.' : 'No places found. Try another name.');
   };
 
@@ -131,12 +98,11 @@ export function LocationStep({ value, onChange, label = 'Location', photoSpot = 
       return;
     }
     here.current = p;
-    const [res, community] = await Promise.all([PlacesService.searchNearby(p.lat, p.lng, 300), CommunityPlacesService.listInArea(p, 300)]);
+    const {places,error} = await searchPostPlaces(p,300);
     if (id !== seq.current) return;
-    const places = [...community.slice(0, 3).map(fromCommunity), ...(res.data?.results ?? []).map(toPlace).filter((x): x is PostPlace => !!x)].slice(0, 8);
     setResults(places);
     setStatus('idle');
-    if (!res.success && places.length === 0) setMessage(googleMessage(res.code, "Search isn't working right now. Please try again."));
+    if (error) setMessage(error);
     else if (places.length === 0) setMessage(allowPin ? 'Nothing found right here. Search by name, or drop a pin.' : 'Nothing found right here. Search by name.');
   };
 
@@ -181,7 +147,7 @@ export function LocationStep({ value, onChange, label = 'Location', photoSpot = 
               ) : (
                 <ul className="cf-results" aria-label="Places where the photo was taken">
                   {photoAnswer.places.map((r) => (
-                    <li key={`p-${r.placeId ?? ''}-${r.lat}-${r.lng}`}>
+                    <li key={`p-${r.restaurantId ?? r.communityPlaceId ?? r.name}-${r.lat}-${r.lng}`}>
                       <button type="button" className="cf-results__item" onClick={() => choose(r)}>
                         <MapPin size={16} aria-hidden="true" />
                         <span>
@@ -243,7 +209,7 @@ export function LocationStep({ value, onChange, label = 'Location', photoSpot = 
           {results.length > 0 && (
             <ul className="cf-results" aria-label="Places">
               {results.map((r) => (
-                <li key={`${r.placeId ?? ''}-${r.lat}-${r.lng}`}>
+                <li key={`${r.restaurantId ?? r.communityPlaceId ?? r.name}-${r.lat}-${r.lng}`}>
                   <button type="button" className="cf-results__item" onClick={() => choose(r)}>
                     <MapPin size={16} aria-hidden="true" />
                     <span>
@@ -259,6 +225,10 @@ export function LocationStep({ value, onChange, label = 'Location', photoSpot = 
         </>
       )}
 
+      {(results.some(p=>p.directoryId) || photoAnswer?.places?.some(p=>p.directoryId)) && <small className="text-muted"><a href="https://open.toronto.ca/open-data-license/">Contains information licensed under the Open Government Licence – Toronto.</a></small>}
+      {(results.some(p=>p.listed && !p.directoryId) || photoAnswer?.places?.some(p=>p.listed && !p.directoryId)) &&
+        <small className="cf-field__hint"><a href="https://www.geoapify.com/">Powered by Geoapify</a> · © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a></small>}
+
       {pinOpen && (
         <LocationPickerModal
           title="Drop a pin"
@@ -268,7 +238,7 @@ export function LocationStep({ value, onChange, label = 'Location', photoSpot = 
           onClose={() => setPinOpen(false)}
           onConfirm={({ lat, lng, address }) => {
             setPinOpen(false);
-            const isCoords = /^-?\d/.test(address);
+            const isCoords = /^-?\d+(?:\.\d+)?,\s*-?\d+(?:\.\d+)?$/.test(address);
             choose({ lat, lng, name: isCoords ? null : address.split(',')[0], address: isCoords ? null : address, placeId: null });
           }}
         />

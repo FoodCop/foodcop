@@ -209,7 +209,6 @@ export function LocationsStep({ profile, onSaved, renderSubmit }: StepProps) {
       lat: d.place?.lat ?? null,
       lng: d.place?.lng ?? null,
       addressPublic: !model.addressHidden,
-      placeId: d.place?.placeId ?? null,
     };
   };
 

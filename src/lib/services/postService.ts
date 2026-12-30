@@ -48,7 +48,10 @@ export const SUGGESTED_LABELS = ['Must-Try Dish', 'Must-Try Spot', 'Weird Combo'
 export const RESTAURANT_LABELS = ['Must-Try Spot', 'Hidden Gem', 'Great Ambience', 'Date Night', 'Family Friendly', 'Good Value'];
 
 export interface PostPlace {
-  /** Google place id, when the place came from Google / Scout search. */
+  /** Listed public venue, distinct from a private dropped pin. */
+  listed?: boolean;
+  directoryId?: string;
+  /** Legacy Google link only. Never store an external provider ID in this field. */
   placeId?: string | null;
   name?: string | null;
   address?: string | null;
@@ -119,8 +122,8 @@ export function missingForPublish(input: PostInput): string | null {
       if (!(input.steps ?? []).some((s) => s.trim())) return 'Add at least one step.';
       return null;
     case 'restaurant':
-      // Only listed places for now; adding a new restaurant comes in Phase 7.
-      if (!input.place?.placeId && !input.place?.restaurantId && !input.place?.communityPlaceId) return 'Pick the restaurant from search.';
+      // External listings are stored as name, address and coordinates.
+      if (!input.place?.listed && !input.place?.placeId && !input.place?.restaurantId && !input.place?.communityPlaceId) return 'Pick the restaurant from search.';
       return null;
   }
 }
@@ -141,12 +144,12 @@ async function uploadPhotos(photos: (Blob | string)[]): Promise<ServiceResult<st
  * private spot - a dropped pin or the photo's own GPS, not a listed place -
  * is then saved rounded to about 1 km, without the street address.
  */
-export async function blurPrivateSpot<P extends { lat: number; lng: number; address?: string | null; placeId?: string | null; communityPlaceId?: string | null; restaurantId?: string | null }>(
+export async function blurPrivateSpot<P extends { listed?: boolean; lat: number; lng: number; address?: string | null; placeId?: string | null; communityPlaceId?: string | null; restaurantId?: string | null }>(
   supabase: NonNullable<ReturnType<typeof createClient>>,
   userId: string,
   place: P | null,
 ): Promise<P | null> {
-  if (!place || place.placeId || place.communityPlaceId || place.restaurantId) return place;
+  if (!place || place.listed || place.placeId || place.communityPlaceId || place.restaurantId) return place;
   const { data, error } = await supabase.from('user_settings').select('post_exact_location').eq('user_id', userId).maybeSingle();
   if (error || data?.post_exact_location !== false) return place;
   return { ...place, lat: Math.round(place.lat * 100) / 100, lng: Math.round(place.lng * 100) / 100, address: null };
@@ -220,7 +223,7 @@ export const PostService = {
         ? { source_url: input.source.url.slice(0, 600), source_platform: input.source.platform, source_author: input.source.author?.slice(0, 120) ?? null }
         : {}),
       // Only sent when used, so other posts work before the Phase 7 migration.
-      ...(place?.communityPlaceId ? { community_place_id: place.communityPlaceId } : {}),
+      ...(place?.communityPlaceId || existingId ? { community_place_id: place?.communityPlaceId ?? null } : {}),
       // Drafts keep the new restaurant's details until it's published.
       ...(newPlace && status === 'DRAFT' ? { new_place: newPlace } : existingId && kind === 'restaurant' ? { new_place: null } : {}),
       menu_item_id: kind === 'food' && !home ? input.menuItemId ?? null : null,

@@ -5,7 +5,7 @@
  *
  * Provides a typed interface to the YouTube Data API v3, routed through
  * /api/youtube/[action] - a server-side Next.js Route Handler using
- * YOUTUBE_API_KEY (same pattern as /api/gemini and /api/places), not a
+ * YOUTUBE_API_KEY (same pattern as /api/gemini), not a
  * Supabase Edge Function. The youtube-proxy Edge Function this used to call
  * was never deployed to this project (confirmed: 503s), so it's replaced
  * entirely rather than left as a silent dead path.

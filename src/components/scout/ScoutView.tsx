@@ -1,47 +1,33 @@
 'use client';
 
-/**
- * ============================================================================
- * SCOUT VIEW — Full-Bleed Spatial Intelligence (Next.js Port)
- * ============================================================================
- *
- * Ported from legacy/fuzoapp/src/features/scout/components/ScoutView.tsx
- * Key changes:
- *   - Removed Vite imports (API_KEYS, supabase legacy client)
- *   - Uses process.env for API key
- *   - Uses createClient() from @/lib/supabase/client
- *   - Uses useAuth() from AuthProvider instead of prop-based authUser
- *   - SnapStudio integration stubbed (not yet ported)
- *   - Google Maps script loaded via <Script> tag in layout.tsx
- */
-
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import { createPortal } from 'react-dom';
 import { Search, X, RefreshCw, Navigation, Locate, MapPin, Loader2 } from 'lucide-react';
 import { createClient } from '@/lib/supabase/client';
-import { PlacesService } from '@/lib/services/placesService';
+import FreeMapView from '@/components/maps/FreeMapView';
+import type { FreeMap, Point, Pin } from '@/lib/maps/freeMap';
+import { currentLocation } from '@/lib/maps/freeMap';
+import { geoQuery } from '@/lib/maps/geoClient';
+import type { Venue } from '@/lib/maps/geoProvider';
+import { usePlaceSearch } from './usePlaceSearch';
+import { getDistanceToPolyline } from '@/lib/scout/geometryUtils';
 import { PlateService } from '@/lib/services/plateService';
 import { normalizeItemForPlateSave } from '@/lib/services/savedItems';
-import { UserSettingsService } from '@/lib/services/userSettingsService';
+import {useRestaurantTaste} from '@/lib/hooks/useRestaurantTaste';
+import {rankRestaurant} from '@/lib/recommendation/restaurantRanking';
 import { useAuth } from '../auth/AuthProvider';
 import ShareSheet, { type SharePayload } from '../share/ShareSheet';
 import type { AppItem } from '@/types/appItem';
-import type { ScoutPlace, ScoutFilter, MapLike } from '@/types/scout';
-import { getGoogleMaps } from '@/types/scout';
-import { googleMessage } from '@/lib/google/limits';
+import type { ScoutPlace, ScoutFilter } from '@/types/scout';
 import { withoutGoogleLink } from '@/lib/google/photos';
-import { useMapsFailed } from '@/lib/maps/mapsHealth';
 import { MapUnavailable } from '@/components/maps/MapUnavailable';
 import {
-  toScoutPlace,
   toSavedScoutPlace,
-  calculateNeuralMatch,
   sortPlaces,
   filterPlaces,
   chipSort,
-  mergePlaceDetails,
   shouldApplyLatestRequest,
   getDistanceInMeters,
-  extractSuggestionText
 } from '@/lib/scout/scoutLogic';
 import { ScoutDiscoveryPanel } from './ScoutDiscoveryPanel';
 import { ScoutPlaceModal } from './ScoutPlaceModal';
@@ -56,9 +42,18 @@ import { ScoutAddPinModal } from './ScoutAddPinModal';
 import { ActivityEventService } from '@/lib/services/activityEventService';
 import { RestaurantService, type FuzoRestaurantLink } from '@/lib/services/restaurantService';
 import { getOpenStatus, hasAnyHours } from '@/lib/restaurant/hours';
-import { buildPinElement, createHtmlMarker, groupPlaces } from '@/lib/scout/mapPins';
+import { buildPinElement, groupPlaces } from '@/lib/scout/mapPins';
 
-const MAPS_API_KEY = process.env.NEXT_PUBLIC_GOOGLE_MAPS_API_KEY ?? '';
+import { directoryImage, directoryHours, type DirectoryEntry, directoryPlaces, matchesQuery, branchIndex } from '@/lib/services/restaurantDirectory';
+
+const TORONTO = {lat:43.6532,lng:-79.3832};
+const EMPTY_PINS: Pin[] = [];
+type SearchPage = { point:Point; radius:number; name?:string; offset:number };
+
+function nearbyPlace(venue:Venue): ScoutPlace {
+  return {...venue, markerSource:'nearby', cat:'Restaurant', rating:0, reviews:0, phone:'',
+    website:'', vibe:[], img:'', timings:{}, menu:[], userReviews:[], photos:[]};
+}
 
 export default function ScoutView() {
   const { user } = useAuth();
@@ -69,7 +64,6 @@ export default function ScoutView() {
   const [isLoading, setIsLoading] = useState(false);
   const [selectedPlace, setSelectedPlace] = useState<ScoutPlace | null>(null);
   const [modalTab, setModalTab] = useState('overview');
-  const [isLoadingDetails, setIsLoadingDetails] = useState(false);
   const [isMapReady, setIsMapReady] = useState(false);
   // Current zoom - pins regroup as it changes.
   const [mapZoom, setMapZoom] = useState(13);
@@ -78,19 +72,17 @@ export default function ScoutView() {
   // shows all of them, even ones outside the current search area).
   const [savedPlaces, setSavedPlaces] = useState<ScoutPlace[]>([]);
   // Legend filter: which group the list + map show. Tapping the active one again = all.
-  const [sourceView, setSourceView] = useState<'all' | 'google' | 'fuzo' | 'saved'>('all');
+  const [sourceView, setSourceView] = useState<'all' | 'nearby' | 'fuzo' | 'saved'>('all');
   // Bumped to open the mobile list sheet when a legend item is tapped.
   const [panelOpenSignal, setPanelOpenSignal] = useState(0);
   // Deep link from the dashboard: open this place once its area has loaded.
-  const [pendingPlace, setPendingPlace] = useState<{ placeId?: string; restaurantId?: string; name: string; lat: number; lng: number } | null>(null);
+  const [pendingPlace, setPendingPlace] = useState<{ listingId?: string; placeId?: string; restaurantId?: string; name: string; lat: number; lng: number } | null>(null);
   const [sharing, setSharing] = useState<SharePayload | null>(null);
   const [actionToast, setActionToast] = useState<string | null>(null);
 
   const [isAddPinModalOpen, setIsAddPinModalOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [showSuggestions, setShowSuggestions] = useState(false);
-  const [placeSuggestions, setPlaceSuggestions] = useState<Array<{ text: string; placeId: string }>>([]);
-  const searchTimerRef = useRef<any>(null);
 
   const [filter, setFilter] = useState<ScoutFilter>({
     type: 'all',
@@ -99,24 +91,20 @@ export default function ScoutView() {
     maxDistance: 5000,
     sortBy: 'match'
   });
-  const [pinnedPlace, setPinnedPlace] = useState<ScoutPlace | null>(null);
   const [isPinningMode, setIsPinningMode] = useState(false);
   const [addPinCoords, setAddPinCoords] = useState<{ lat: number; lng: number } | undefined>();
 
   const [userLocation, setUserLocation] = useState<{ lat: number; lng: number } | null>(null);
-  const [mapCenter, setMapCenter] = useState<{ lat: number; lng: number } | null>(null);
+  const [mapCenter, setMapCenter] = useState<Point>(TORONTO);
 
   // --- Refs ---
-  const mapRef = useRef<HTMLDivElement>(null);
-  const mapInstanceRef = useRef<MapLike | null>(null);
+  const mapInstanceRef = useRef<FreeMap | null>(null);
   // In-app directions (route from the user's location, like Google Maps).
   const directions = useScoutDirections(mapInstanceRef, isMapReady);
   const startDirectionsRef = useRef(directions.start);
   useEffect(() => {
     startDirectionsRef.current = directions.start;
   }, [directions.start]);
-  // Restaurants along the route (a stable array from state - the status object is rebuilt every render).
-  const alongPlaces = directions.alongStatus.status === 'ready' ? directions.alongStatus.places : null;
   const picking = !!directions.pick;
 
   // Phones: the panel folds to one line so the whole route shows.
@@ -179,7 +167,6 @@ export default function ScoutView() {
       window.history.replaceState(window.history.state, '', url.toString());
     }
   };
-  const activeMarkersRef = useRef<any[]>([]);
   const requestSeq = useRef(0);
   const mounted = useRef(true);
 
@@ -188,130 +175,63 @@ export default function ScoutView() {
     return () => { mounted.current = false; };
   }, []);
 
-  // --- Autocomplete ---
-  const fetchSuggestions = useCallback(async (input: string) => {
-    if (!input || input.length < 2) {
-      setPlaceSuggestions([]);
-      return;
-    }
-    const google = getGoogleMaps();
-    if (!google) return;
-    try {
-      if (typeof (google as any).importLibrary === 'function') {
-        const placesLib = await (google as any).importLibrary('places') as any;
-        if (placesLib?.AutocompleteSuggestion) {
-          const response = await placesLib.AutocompleteSuggestion.fetchAutocompleteSuggestions({ input });
-          if (response?.suggestions) {
-            const parsed = response.suggestions
-              .map(extractSuggestionText)
-              .filter((s: any): s is { text: string; placeId: string } => s !== null)
-              .slice(0, 4);
-            setPlaceSuggestions(parsed);
-          } else {
-            setPlaceSuggestions([]);
-          }
-        }
-      }
-    } catch (err) {
-      console.error('ScoutView autocomplete error:', err);
-    }
-  }, []);
-
-  const suggestions = useMemo(() => {
-    return placeSuggestions.map(p => ({ text: p.text, placeId: p.placeId, type: 'place' as const }));
-  }, [placeSuggestions]);
+  const lookup = usePlaceSearch(mapCenter);
 
   const showActionToast = useCallback((message: string) => {
     setActionToast(message);
     setTimeout(() => setActionToast(null), 3000);
   }, []);
 
-  const mapsFailed = useMapsFailed();
+  const [mapsFailed,setMapsFailed] = useState(false);
+  const [searched,setSearched] = useState<(Point & {radius:number}) | null>(null);
+  const [viewCenter,setViewCenter] = useState<Point | null>(null);
+  const [nextPage,setNextPage] = useState<SearchPage | null>(null);
+  const [isLoadingMore,setIsLoadingMore] = useState(false);
+  const [localQuery,setLocalQuery] = useState('');
+  const applyMapCentre = useCallback((controller:FreeMap) => {
+    const {lat,lng} = controller.map.getCenter().wrap();
+    const point = {lat,lng};
+    setMapCenter(point);
+    setViewCenter(point);
+    return point;
+  },[]);
 
-  // --- Data Fetching: Source A (Google Places) ---
-  // Each search costs money, so opening Explore or moving the map never runs
-  // one: only the search bar, "Search this area" and "Load more" do
-  // (docs/GOOGLE_COST_PLAN.md). FUZO's own places (below) load by themselves.
-  const [searched, setSearched] = useState<{ lat: number; lng: number; radius: number } | null>(null);
-  // Where the map is now, to know when "Search this area" is worth offering.
-  const [viewCenter, setViewCenter] = useState<{ lat: number; lng: number } | null>(null);
-  const [nextPage, setNextPage] = useState<{ kind: 'nearby' | 'textsearch'; token: string } | null>(null);
-  const [isLoadingMore, setIsLoadingMore] = useState(false);
-
-  /** Makes the map's centre the area FUZO's own places load for. Free. */
-  const applyMapCentre = useCallback((map: MapLike) => {
-    const center = map.getCenter();
-    if (!center) return null;
-    const here = {
-      lat: typeof center.lat === 'function' ? center.lat() : center.lat,
-      lng: typeof center.lng === 'function' ? center.lng() : center.lng,
-    };
-    setMapCenter(here);
-    setViewCenter(here);
-    return here;
-  }, []);
-
-  const fetchPlaces = useCallback(async (map: MapLike, query?: string) => {
-    const here = applyMapCentre(map);
-    if (!here) return;
-    setIsLoading(true);
-    setNextPage(null);
+  async function requestPage(page:SearchPage) {
     const seq = ++requestSeq.current;
-
+    setIsLoading(!page.offset);
+    setIsLoadingMore(!!page.offset);
     try {
-      const result = query
-        ? await PlacesService.searchByText(query, here.lat, here.lng, filter.maxDistance)
-        : await PlacesService.searchNearby(here.lat, here.lng, filter.maxDistance);
-
-      if (!shouldApplyLatestRequest(mounted, seq, requestSeq)) return;
-      setIsLoading(false);
-
-      if (result.success) {
-        setSearched({ ...here, radius: filter.maxDistance });
-        setMainMapPlaces((result.data?.results ?? []).map((r, i) => toScoutPlace(r, i)));
-        const token = result.data?.next_page_token;
-        if (token) setNextPage({ kind: query ? 'textsearch' : 'nearby', token });
-      } else {
-        showActionToast(googleMessage(result.code, "We couldn't search this area. Please try again."));
-      }
-    } catch (err) {
-      console.error('Scout fetch error:', err);
-      if (shouldApplyLatestRequest(mounted, seq, requestSeq)) {
+      const matches = await geoQuery({action:'nearby',...page});
+      if (!shouldApplyLatestRequest(mounted,seq,requestSeq)) return;
+      setSearched({...page.point,radius:page.radius});
+      setMainMapPlaces(old => {
+        const all = new Map((page.offset ? old : []).map(p=>[p.id,p]));
+        matches.forEach(p=>all.set(p.id,nearbyPlace(p)));
+        return [...all.values()];
+      });
+      setNextPage(matches.length === 20 ? {...page,offset:page.offset+20} : null);
+    } catch {
+      if (shouldApplyLatestRequest(mounted,seq,requestSeq)) showActionToast('Nearby search unavailable. Showing local places.');
+    } finally {
+      if (shouldApplyLatestRequest(mounted,seq,requestSeq)) {
         setIsLoading(false);
-        showActionToast("We couldn't search this area. Please try again.");
+        setIsLoadingMore(false);
       }
     }
-  }, [filter.maxDistance, showActionToast, applyMapCentre]);
-
-  // The next 20 places, when asked for. Google's token works ~2s after it's issued: wait and retry once.
-  const loadMorePlaces = useCallback(async () => {
-    if (!nextPage || isLoadingMore) return;
-    setIsLoadingMore(true);
-    const seq = requestSeq.current;
-    let more = await PlacesService.nextPage(nextPage.kind, nextPage.token);
-    if (more.success && more.data?.status === 'INVALID_REQUEST') {
-      await new Promise((r) => setTimeout(r, 2000));
-      more = await PlacesService.nextPage(nextPage.kind, nextPage.token);
-    }
-    if (!shouldApplyLatestRequest(mounted, seq, requestSeq)) return;
-    setIsLoadingMore(false);
-    if (!more.success) {
-      showActionToast(googleMessage(more.code, "We couldn't load more places. Please try again."));
-      return;
-    }
-    setMainMapPlaces((prev) => {
-      const ids = new Set(prev.map((p) => p.placeId || p.id));
-      const extra = (more.data?.results ?? []).map((r, i) => toScoutPlace(r, prev.length + i));
-      return [...prev, ...extra.filter((p) => !ids.has(p.placeId || p.id))];
-    });
-    const token = more.data?.next_page_token;
-    setNextPage(token ? { kind: nextPage.kind, token } : null);
-  }, [nextPage, isLoadingMore, showActionToast]);
+  }
+  function fetchPlaces(controller:FreeMap, query?:string) {
+    const point = applyMapCentre(controller);
+    setNextPage(null);
+    setLocalQuery(query?.trim() || '');
+    void requestPage({point,radius:filter.maxDistance,name:query?.trim(),offset:0});
+  }
 
   // --- Data Fetching: Source B (Community FUZO Pins) ---
   // Community pins (fuzo_locations) inside the current search area - not a
   // random global 50. No invented ratings: a pin only carries what its author saved.
+  const fuzoSeq = useRef(0);
   const loadFuzo = useCallback(async () => {
+    const seq = ++fuzoSeq.current;
     const supabase = createClient();
     if (!supabase || !mapCenter) return;
     const radius = filter.maxDistance;
@@ -326,7 +246,7 @@ export default function ScoutView() {
       .lte('longitude', mapCenter.lng + dLng)
       .order('created_at', { ascending: false })
       .limit(200);
-    if (data) {
+    if (data && mounted.current && seq === fuzoSeq.current) {
       setCommunitySnapPlaces(data.map((row, i) => ({
         id: `fuzo-${row.id || i}`,
         placeId: row.place_id || undefined,
@@ -393,7 +313,8 @@ export default function ScoutView() {
   );
 
   useEffect(() => {
-    loadFuzo();
+    const timer = window.setTimeout(loadFuzo,0);
+    return () => window.clearTimeout(timer);
   }, [loadFuzo]);
 
   // ── Community-added restaurants (Create -> Restaurant -> Add a new one) ──
@@ -434,10 +355,24 @@ export default function ScoutView() {
     [communityAdded],
   );
 
+  const [catalogVersion,refreshCatalog]=React.useReducer((n:number)=>n+1,0);
+  const [saveVersion,refreshTaste]=React.useReducer((n:number)=>n+1,0);
+  const {taste,settings,ready:tasteReady}=useRestaurantTaste(user?.id,catalogVersion+saveVersion);
+  const [catalog,setCatalog] = useState<{center:Point; rows:DirectoryEntry[]} | null>(null);
+  const directory = catalog?.rows ?? [];
+  useEffect(()=>{
+    let cancelled = false;
+    directoryPlaces(mapCenter,filter.maxDistance).then(rows=>{
+      if (!cancelled) setCatalog({center:mapCenter,rows});
+    });
+    return ()=>{ cancelled=true; };
+  },[mapCenter,filter.maxDistance,catalogVersion]);
+
   // --- Merged Places ---
   const activePlaces = useMemo(() => {
     const seen = new Set<string>();
     const merged: ScoutPlace[] = [];
+    const duplicate=branchIndex();
 
     const addUnique = (places: ScoutPlace[], checkDistance: boolean = false) => {
       for (const p of places) {
@@ -450,20 +385,33 @@ export default function ScoutView() {
           distMeters = dist;
         }
         const key = p.placeId || p.id;
-        if (!seen.has(key)) {
+        if (!seen.has(key) && !duplicate(p)) {
           seen.add(key);
-          merged.push({ ...p, matchPercentage: calculateNeuralMatch(p), distanceText: distStr, distanceMeters: distMeters });
+          const rank=rankRestaurant({
+            id:p.id,cuisines:[p.cat],distanceMeters:distMeters??Infinity,
+            rating:p.rating,reviews:p.reviews,open:p.currentOpeningHours?.open_now,
+          },taste);
+          merged.push({...p,matchPercentage:rank.percentage,discoveryScore:rank.score,
+            trending:rank.momentum>0,distanceText:distStr,distanceMeters:distMeters});
         }
       }
     };
 
-    addUnique(mainMapPlaces, true);
+
+    addUnique(directory.map(p=>({
+      ...nearbyPlace(p), markerSource:'fuzo' as const,
+      directoryOwner:p.owner_id,rating:p.rating??0,reviews:p.review_count??0,
+      cat:(p.cuisines.join(' · ') || 'Restaurant')+(p.owner_id?'':' · Unverified'),
+      img:directoryImage(p), illustrative:!p.photos.length, photos:p.photos,
+      currentOpeningHours:directoryHours(p.hours),
+    })),true);
     addUnique(restaurantPlaces, true);
     addUnique(communitySnapPlaces, true);
     addUnique(communityAddedPlaces, true);
+    addUnique(mainMapPlaces, true);
 
     return sortPlaces(filterPlaces(merged, filter), chipSort(filter));
-  }, [mainMapPlaces, restaurantPlaces, communitySnapPlaces, communityAddedPlaces, filter, mapCenter]);
+  }, [taste, directory, mainMapPlaces, restaurantPlaces, communitySnapPlaces, communityAddedPlaces, filter, mapCenter]);
 
   // --- FUZO restaurants on the map ---
   // Google places whose place_id is linked to a FUZO restaurant account (the
@@ -477,18 +425,30 @@ export default function ScoutView() {
     [restaurantById, fuzoByPlace, areaRestaurants],
   );
 
+  const suggestions = [
+    ...activePlaces.filter(p=>searchQuery.trim() && matchesQuery(p,searchQuery))
+      .map(place=>({text:place.name,point:place,place})),
+    ...lookup.suggestions.map(point=>({text:point.text,point,place:null})),
+  ].slice(0,5);
+  const alongPlaces = useMemo(() => readyRoute && directions.alongWay
+    ? activePlaces.filter(p=>getDistanceToPolyline(p,readyRoute.path)<=500) : null,
+    [activePlaces,readyRoute,directions.alongWay]);
+  const matches = useMemo(()=>activePlaces.filter(p=>
+    matchesQuery(p,localQuery) || (p.cat+' '+String(p.vibe)).toLowerCase().includes(localQuery.toLowerCase())
+  ),[activePlaces,localQuery]);
+
   const sourceCounts = useMemo(() => {
-    const counts = { google: 0, fuzo: 0, saved: savedPlaces.length };
-    activePlaces.forEach(p => {
-      const src = p.markerSource || 'google';
-      if (src === 'google' || src === 'fuzo') counts[src]++;
+    const counts = { nearby: 0, fuzo: 0, saved: savedPlaces.length };
+    matches.forEach(p => {
+      const src = p.markerSource || 'nearby';
+      if (src === 'nearby' || src === 'fuzo') counts[src]++;
     });
     return counts;
-  }, [activePlaces, savedPlaces]);
+  }, [matches, savedPlaces]);
 
   // What the list + map show for the selected legend group.
   const shownPlaces = useMemo(() => {
-    if (sourceView === 'all') return activePlaces;
+    if (sourceView === 'all') return matches;
     if (sourceView === 'saved') {
       return savedPlaces.map((p) => {
         if (!mapCenter) return p;
@@ -496,10 +456,10 @@ export default function ScoutView() {
         return { ...p, distanceMeters: dist, distanceText: dist < 1000 ? `${Math.round(dist)} m` : `${(dist / 1000).toFixed(1)} km` };
       });
     }
-    return activePlaces.filter((p) => (p.markerSource || 'google') === sourceView);
-  }, [sourceView, activePlaces, savedPlaces, mapCenter]);
+    return matches.filter((p) => (p.markerSource || 'nearby') === sourceView);
+  }, [sourceView, matches, savedPlaces, mapCenter]);
 
-  const pickSource = (src: 'google' | 'fuzo' | 'saved') => {
+  const pickSource = (src: 'nearby' | 'fuzo' | 'saved') => {
     setSourceView((cur) => (cur === src ? 'all' : src));
     setPanelOpenSignal((n) => n + 1);
   };
@@ -521,49 +481,43 @@ export default function ScoutView() {
   }, [activePlaces]);
 
   // --- Spatial Callbacks ---
-  const handleMapClick = useCallback((e: any) => {
-    if (isPinningMode) {
-      const lat = e.latLng.lat();
-      const lng = e.latLng.lng();
-      setAddPinCoords({ lat, lng });
+  function handleMapClick(point:Point) {
+    if (isPinningMode && !directions.open) {
+      setAddPinCoords(point);
       setIsAddPinModalOpen(true);
       setIsPinningMode(false);
     }
-  }, [isPinningMode]);
+  }
 
-  const handleRecenterMap = useCallback(() => {
-    navigator.geolocation.getCurrentPosition((p) => {
-      const pos = { lat: p.coords.latitude, lng: p.coords.longitude };
+  async function handleRecenterMap() {
+    try {
+      const pos = await currentLocation();
+      const controller = mapInstanceRef.current;
+      if (!controller || !mounted.current) return;
       setUserLocation(pos);
-      if (mapInstanceRef.current) {
-        mapInstanceRef.current.setCenter(pos);
-        (mapInstanceRef.current as any).setZoom(14);
-        applyMapCentre(mapInstanceRef.current);
-      }
-    });
-  }, [applyMapCentre]);
+      controller.map.jumpTo({center:pos,zoom:13});
+      applyMapCentre(controller);
+    } catch { showActionToast('Location unavailable. Move the map to choose an area.'); }
+  }
 
-  const handleSearch = (e?: React.FormEvent, explicitQuery?: string) => {
+  const handleSearch = (e?: React.FormEvent) => {
     if (e) e.preventDefault();
-    const queryToUse = explicitQuery || searchQuery;
+    lookup.clear();
+    const queryToUse = searchQuery;
     if (queryToUse.trim()) ActivityEventService.track({ type: 'search', metadata: { query: queryToUse.trim() } });
-    if (mapInstanceRef.current) {
+    if (mapInstanceRef.current && queryToUse.trim() && !activePlaces.some(p=>matchesQuery(p,queryToUse))) {
       fetchPlaces(mapInstanceRef.current, queryToUse);
-    }
+    } else setLocalQuery(queryToUse.trim());
     setShowSuggestions(false);
   };
 
   const handlePlaceSelect = (place: ScoutPlace) => {
     setSelectedPlace(place);
-    if (mapInstanceRef.current) {
-      mapInstanceRef.current.panTo({ lat: place.lat, lng: place.lng });
-      (mapInstanceRef.current as any).setZoom(16);
-      if (window.innerWidth >= 768) {
-        (mapInstanceRef.current as any).panBy(-350, 0);
-      }
-    }
+    mapInstanceRef.current?.map.easeTo({
+      center: {lat:place.lat,lng:place.lng}, zoom:15,
+      offset: [window.innerWidth >= 768 ? 220 : 0,0],
+    });
   };
-
 
   // Load which places the signed-in user has already saved, so the modal's
   // Save button can reflect real state (filled/labeled "Saved") instead of
@@ -609,25 +563,19 @@ export default function ScoutView() {
     loadSaved();
   }, [user?.id, loadSaved]);
 
-  // Seed the distance filter's default from Settings' Discovery Radius
-  // (previously always a hardcoded 5km) - only on initial load, so it
-  // doesn't fight a distance the user has since changed via the filter UI.
-  useEffect(() => {
-    if (!user?.id) return;
-    (async () => {
-      const result = await UserSettingsService.get();
-      if (result.success && result.data) {
-        setFilter((prev) => ({ ...prev, maxDistance: result.data!.discoveryRadiusKm * 1000 }));
-      }
-    })();
-  }, [user?.id]);
+  // Only seed radius when the signed-in account or its setting changes.
+  useEffect(()=>{
+    if(!user?.id || !tasteReady)return;
+    const timer=window.setTimeout(()=>setFilter(prev=>({...prev,maxDistance:settings.discoveryRadiusKm*1000})),0);
+    return ()=>window.clearTimeout(timer);
+  },[user?.id,tasteReady,settings.discoveryRadiusKm]);
 
   const toAppItem = (place: ScoutPlace): AppItem => ({
     id: place.id,
     itemType: 'restaurant',
     name: place.name,
     cat: place.cat,
-    img: place.img,
+    img: place.illustrative ? '' : place.img,
     lat: place.lat,
     lng: place.lng,
     placeId: place.placeId,
@@ -644,10 +592,11 @@ export default function ScoutView() {
       // Asks where: FUZO friends/groups or other apps. The link opens Scout on this place.
       const params = new URLSearchParams({ name: place.name, lat: String(place.lat), lng: String(place.lng) });
       if (place.placeId) params.set('place', place.placeId);
+      if (/^(geoapify:|directory:|toronto:|community-)/.test(place.id)) params.set('listing',place.id);
       setSharing({
         title: place.name,
         subtitle: place.address || place.cat,
-        image: place.img || undefined,
+        image: place.illustrative ? undefined : place.img || undefined,
         url: `/scout?${params.toString()}`,
         text: `Check out ${place.name} on FUZO`,
         item: toAppItem(place),
@@ -666,6 +615,7 @@ export default function ScoutView() {
           next.delete(place.id);
           return next;
         });
+        refreshTaste();
         showActionToast(`Removed ${place.name} from your saved places`);
         loadSaved();
       } else {
@@ -682,6 +632,7 @@ export default function ScoutView() {
     });
     if (result.success) {
       setSavedPlaceIds((prev) => new Set(prev).add(place.id));
+      refreshTaste();
       showActionToast(`Saved ${place.name} to your places`);
       loadSaved();
     } else {
@@ -689,85 +640,20 @@ export default function ScoutView() {
     }
   };
 
-  // --- Map Initialization ---
-  useEffect(() => {
-    if (!mapRef.current || !MAPS_API_KEY) return;
-
-    let cancelled = false;
-    let attempts = 0;
-    // ~10s of retrying at 500ms apart before giving up for real.
-    const MAX_ATTEMPTS = 20;
-
-    const initMap = async () => {
-      if (cancelled) return;
-      const google = getGoogleMaps();
-      if (!google) {
-        // Retry if Maps script hasn't loaded yet
-        setTimeout(initMap, 500);
-        return;
-      }
-
-      let MapClass = google.Map;
-      if (!MapClass && typeof google.importLibrary === 'function') {
-        try {
-          const mapsLib = await google.importLibrary("maps") as any;
-          if (cancelled) return;
-          MapClass = mapsLib.Map;
-        } catch {
-          // importLibrary can reject transiently while the rest of the
-          // bootstrap script is still loading - fall through to the retry
-          // below instead of treating one failed attempt as fatal.
-        }
-      }
-
-      if (!MapClass) {
-        // google.maps exists as an empty stub the instant the bootstrap
-        // script's first line runs (`google.maps = google.maps || {}`),
-        // well before the script that actually defines importLibrary/Map
-        // has finished loading - so "google is truthy" doesn't mean "Map is
-        // ready yet". Keep retrying (bounded) instead of giving up on what's
-        // usually just a premature first check - this was a real race that
-        // made the map fail to render on a coin-flip basis.
-        attempts += 1;
-        if (attempts >= MAX_ATTEMPTS) {
-          console.error("Failed to load Google Maps Map class after retrying.");
-          // No map at all: show the message, and FUZO's own places around the user.
-          (window as unknown as { gm_authFailure?: () => void }).gm_authFailure?.();
-          navigator.geolocation.getCurrentPosition((p) => {
-            const pos = { lat: p.coords.latitude, lng: p.coords.longitude };
-            setUserLocation(pos);
-            setMapCenter(pos);
-          }, () => {});
-          return;
-        }
-        setTimeout(initMap, 500);
-        return;
-      }
-
-      const map = new MapClass(mapRef.current!, {
-        center: { lat: 40.7128, lng: -74.0060 },
-        zoom: 13,
-        disableDefaultUI: true,
-        styles: [
-          { elementType: 'geometry', stylers: [{ color: '#f5f5f5' }] },
-          { elementType: 'labels.text.fill', stylers: [{ color: '#616161' }] },
-          { featureType: 'road' as any, elementType: 'geometry', stylers: [{ color: '#ffffff' }] },
-          { featureType: 'road' as any, elementType: 'geometry.stroke', stylers: [{ color: '#e0e0e0' }] },
-          { featureType: 'water' as any, elementType: 'geometry', stylers: [{ color: '#c9e8f5' }] },
-          { featureType: 'poi' as any, stylers: [{ visibility: 'off' }] },
-          { featureType: 'transit' as any, stylers: [{ visibility: 'off' }] },
-        ]
-      });
-
-      mapInstanceRef.current = map;
+  function onMapReady(controller:FreeMap) {
+      mapInstanceRef.current = controller;
+      const {map} = controller;
+      setMapsFailed(false);
       setIsMapReady(true);
-
+      map.setZoom(12);
       // /scout?place=<google place_id>&lat=&lng=&name= (from the dashboard).
       const params = new URLSearchParams(window.location.search);
+      const listing = params.get('listing');
+      const listingId = listing && /^(geoapify:|directory:|toronto:|community-)/.test(listing) ? listing : undefined;
       const linkLat = Number(params.get('lat'));
       const linkLng = Number(params.get('lng'));
-      const deepLink = params.has('lat') && Number.isFinite(linkLat) && Number.isFinite(linkLng)
-        ? { placeId: params.get('place') || undefined, restaurantId: params.get('rid') || undefined, name: params.get('name') || 'Place', lat: linkLat, lng: linkLng }
+      const deepLink = params.has('lat') && params.has('lng') && Math.abs(linkLat)<=90 && Math.abs(linkLng)<=180
+        ? { listingId, placeId: params.get('place') || undefined, restaurantId: params.get('rid') || undefined, name: params.get('name') || 'Place', lat: linkLat, lng: linkLng }
         : null;
       // view=area (e.g. a city from the dashboard): just centre on it and show
       // its food spots - no single-place popup.
@@ -776,105 +662,47 @@ export default function ScoutView() {
       const wantsDirections = params.get('dir') === '1';
       if (deepLink) {
         map.setCenter({ lat: deepLink.lat, lng: deepLink.lng });
-        map.setZoom(areaOnly ? 14 : 16);
+        map.setZoom(areaOnly ? 13 : 15);
         setMapZoom(areaOnly ? 14 : 16);
         if (wantsDirections && !areaOnly) startDirectionsRef.current(deepLink);
         else if (!areaOnly) setPendingPlace(deepLink);
       }
 
-      applyMapCentre(map);
-      map.addListener('click', handleMapClick);
-      map.addListener('idle', () => {
-        const c = map.getCenter();
-        if (c) setViewCenter({ lat: c.lat(), lng: c.lng() });
+      applyMapCentre(controller);
+      map.on('moveend', () => {
+        const {lat,lng} = map.getCenter().wrap();
+        setViewCenter({lat,lng});
+        setMapZoom(Math.round(map.getZoom())+1);
       });
-      map.addListener('zoom_changed', () => {
-        const z = map.getZoom();
-        if (typeof z === 'number') setMapZoom(Math.round(z));
-      });
-
-      navigator.geolocation.getCurrentPosition((p) => {
-        const pos = { lat: p.coords.latitude, lng: p.coords.longitude };
+      currentLocation().then(pos => {
+        if (!mounted.current || mapInstanceRef.current !== controller) return;
         setUserLocation(pos);
-        // Opened on a specific place? Show the blue dot, but stay on that place.
-        if (deepLink) return;
-        map.setCenter(pos);
-        applyMapCentre(map);
-      }, () => {});
-    };
-
-    initMap();
-
-    // No cleanup previously existed here at all - navigating away (e.g. to
-    // /discover) left the Maps instance's own listeners and every marker
-    // still alive and still referencing this DOM node after React had
-    // already unmounted it. A later window resize (e.g. toggling a
-    // browser's device-emulation mode) can make the Maps SDK's own internal
-    // resize-repaint logic try to touch that now-detached node, which
-    // surfaces as a generic, hard-to-trace React "Failed to execute
-    // 'removeChild'" error with no application code in the stack (the crash
-    // is inside React-DOM's own reconciler, not this file).
-    return () => {
-      cancelled = true;
-      const google = getGoogleMaps();
-      activeMarkersRef.current.forEach((m) => m.setMap(null));
-      activeMarkersRef.current = [];
-      if (mapInstanceRef.current && google?.event) {
-        google.event.clearInstanceListeners(mapInstanceRef.current);
-      }
-      mapInstanceRef.current = null;
-    };
-  }, []);
-
-  // Re-bind click handler when pinning mode changes
-  useEffect(() => {
-    if (!mapInstanceRef.current) return;
-    mapInstanceRef.current.addListener('click', handleMapClick);
-  }, [handleMapClick]);
-
-  // --- Marker Rendering ---
-  // Place pins are HTML pills (src/lib/scout/mapPins.ts); this teardrop icon
-  // is only used for the user's own location marker.
-  const getPinIcon = (google: any, color: string, isUser = false) => {
-    const width = isUser ? 36 : 28;
-    const height = isUser ? 48 : 38;
-    const svg = `<svg width="${width}" height="${height}" viewBox="0 0 24 32" fill="none" xmlns="http://www.w3.org/2000/svg">
-      <path d="M12 0C5.37 0 0 5.37 0 12c0 8.5 12 20 12 20s12-11.5 12-20C24 5.37 18.63 0 12 0z" fill="${color}" stroke="#ffffff" stroke-width="1.5" />
-      <circle cx="12" cy="12" r="${isUser ? 5 : 4}" fill="#ffffff" opacity="${isUser ? '1' : '0.9'}" />
-    </svg>`;
-    return {
-      url: `data:image/svg+xml;charset=UTF-8,${encodeURIComponent(svg)}`,
-      scaledSize: new google.Size(width, height),
-      anchor: new google.Point(width / 2, height)
-    };
-  };
+        if (!deepLink && getDistanceInMeters(map.getCenter().lat,map.getCenter().lng,TORONTO.lat,TORONTO.lng)<10) {
+          map.setCenter(pos);
+          applyMapCentre(controller);
+        }
+      }).catch(()=>{});
+  }
 
   useEffect(() => {
-    if (!isMapReady || !mapInstanceRef.current) return;
-    const google = getGoogleMaps();
-    if (!google) return;
-
-    activeMarkersRef.current.forEach(m => m.setMap(null));
-    activeMarkersRef.current = [];
-
+    const controller = mapInstanceRef.current;
+    if (!isMapReady || !controller) return;
     // Food-app style pins: nearby places merge into one pill with a count and
     // "Name +N more"; FUZO restaurants lead their group and show any real offer.
-    const map = mapInstanceRef.current;
     // While directions are open only the route shows (like Google Maps) - plus
     // the restaurants along it when "Food along the way" is on.
     // (No pins at all while choosing a spot on the map - just the centre pin.)
-    const pinPlaces = directions.open ? (picking ? [] : alongPlaces ?? []) : shownPlaces;
-    const groups = groupPlaces(pinPlaces, mapZoom, (p) => !!fuzoLinkFor(p));
-    const markers: { setMap: (m: unknown) => void }[] = groups.map((group) => {
-      const leadFuzo = fuzoLinkFor(group.lead);
+    const pinPlaces = picking || isPinningMode ? [] : directions.open ? alongPlaces ?? [] : shownPlaces;
+    const groups = groupPlaces(pinPlaces, mapZoom, (p) => !!p.directoryOwner || !!fuzoLinkFor(p), 110);
+    const markers = groups.map((group) => {
+      const leadFuzo = group.lead.directoryOwner || fuzoLinkFor(group.lead);
       const tag = group.places.map((p) => fuzoLinkFor(p)?.offerTitle).find(Boolean) ?? null;
       const el = buildPinElement(group, { isFuzo: !!leadFuzo, tag });
-      return createHtmlMarker(
-        google,
-        map,
-        { lat: group.lat, lng: group.lng },
-        el,
-        () => {
+      const wrapper = document.createElement('div');
+      wrapper.append(el);
+      wrapper.style.zIndex = String(leadFuzo ? 500 : tag ? 400 : 100 + group.places.length);
+      wrapper.addEventListener('click', event => {
+          event.stopPropagation();
           if (group.places.length === 1) {
             setSelectedPlace(group.lead);
             return;
@@ -887,56 +715,20 @@ export default function ScoutView() {
             setSelectedPlace(group.lead);
             return;
           }
-          const bounds = new google.LatLngBounds();
-          group.places.forEach((p) => bounds.extend({ lat: p.lat, lng: p.lng }));
-          map.fitBounds(bounds, 80);
-        },
-        leadFuzo ? 500 : tag ? 400 : 100 + group.places.length,
-      );
+          const zoom = controller.map.getZoom();
+          controller.fit(group.places,80);
+          if (controller.map.getZoom() <= zoom) controller.map.setZoom(zoom + 1);
+      });
+      return controller.addMarker(group,{element:wrapper,anchor:'top-left'});
     });
-
-    // While directions are open the route draws its own blue "you are here" dot.
-    if (userLocation && !directions.open) {
-      const userMarker = new google.Marker({
-        position: userLocation,
-        map: mapInstanceRef.current,
-        zIndex: 1000,
-        icon: getPinIcon(google, '#d64545', true)
-      });
-      markers.push(userMarker);
-    }
-
-    activeMarkersRef.current = markers as typeof activeMarkersRef.current;
-
-    if (pinnedPlace) {
-      const pinnedMarker = new google.Marker({
-        position: { lat: pinnedPlace.lat, lng: pinnedPlace.lng },
-        animation: google.Animation.DROP,
-        icon: {
-          path: google.SymbolPath.BACKWARD_CLOSED_ARROW,
-          scale: 8,
-          fillColor: '#f06292',
-          fillOpacity: 1,
-          strokeColor: '#ffffff',
-          strokeWeight: 2,
-        },
-        map: mapInstanceRef.current,
-        zIndex: 999
-      });
-      pinnedMarker.addListener('click', () => setSelectedPlace(pinnedPlace));
-      // Track it alongside the other markers - previously untracked, so it
-      // was never cleared on the next re-render (leaking one stray marker
-      // per pinnedPlace change) or on unmount.
-      activeMarkersRef.current.push(pinnedMarker);
-    }
-  }, [isMapReady, shownPlaces, pinnedPlace, userLocation, fuzoLinkFor, mapZoom, directions.open, alongPlaces, picking]);
+    return () => { markers.forEach(marker=>marker.remove()); };
+  }, [isMapReady, shownPlaces, fuzoLinkFor, mapZoom, directions.open, alongPlaces, picking, isPinningMode]);
 
   // --- Deep link: open the linked place once its area has loaded ---
-  // (adjust-state-during-render, so it runs exactly once after the first fetch
-  // around the linked spot finishes). If Google didn't return it in the nearby
-  // results, open it from its place_id - the detail fetch below fills it in.
+  // Use the link coordinates even when the place isn't in the local results.
   if (
     pendingPlace &&
+    (!/^(directory:|toronto:)/.test(pendingPlace.listingId??'') || catalog?.center===mapCenter) &&
     isMapReady &&
     !isLoading &&
     mapCenter &&
@@ -946,15 +738,16 @@ export default function ScoutView() {
     // A FUZO restaurant (rid) keeps its marker id, so its pop-up shows "View on FUZO".
     const fuzoId = pendingPlace.restaurantId ? `fuzo-rest-${pendingPlace.restaurantId}` : null;
     const found =
+      activePlaces.find(p=>p.id===pendingPlace.listingId) ??
       (fuzoId ? activePlaces.find((p) => p.id === fuzoId) : undefined) ??
       (pendingPlace.placeId ? activePlaces.find((p) => p.placeId === pendingPlace.placeId) : undefined);
     setSelectedPlace(
       found ?? {
-        id: fuzoId || pendingPlace.placeId || `link-${pendingPlace.lat},${pendingPlace.lng}`,
+        id: fuzoId || pendingPlace.listingId || pendingPlace.placeId || `link-${pendingPlace.lat},${pendingPlace.lng}`,
         placeId: pendingPlace.placeId,
-        markerSource: fuzoId ? 'fuzo' : 'google',
+        markerSource: fuzoId || pendingPlace.listingId?.startsWith('community-') ? 'fuzo' : 'nearby',
         name: pendingPlace.name,
-        cat: 'Restaurant',
+        cat: pendingPlace.listingId?.startsWith('toronto:') ? 'Restaurant · Unverified' : 'Restaurant',
         rating: 0,
         reviews: 0,
         address: '',
@@ -973,31 +766,6 @@ export default function ScoutView() {
     setPendingPlace(null);
   }
 
-  // --- Detail Fetching ---
-  useEffect(() => {
-    if (!selectedPlace || selectedPlace.isNewFind) return;
-    if (selectedPlace.phone || (selectedPlace.userReviews && selectedPlace.userReviews.length > 0)) return;
-
-    if (selectedPlace.markerSource === 'google' && selectedPlace.placeId) {
-      const fetchDetails = async () => {
-        setIsLoadingDetails(true);
-        try {
-          const result = await PlacesService.getPlaceDetails(selectedPlace.placeId as string);
-          if (result.success && result.data?.result) {
-            const detailedPlace = mergePlaceDetails(selectedPlace, result.data.result);
-            setSelectedPlace(detailedPlace);
-            setMainMapPlaces(prev => prev.map(p => p.id === selectedPlace.id ? detailedPlace : p));
-          }
-        } catch (err) {
-          console.error('Failed to fetch place details:', err);
-        } finally {
-          setIsLoadingDetails(false);
-        }
-      };
-      fetchDetails();
-    }
-  }, [selectedPlace?.id]);
-
   // "Search this area": until the first search, then once the map has moved
   // well away from it or the radius has grown.
   const movedAway =
@@ -1012,7 +780,11 @@ export default function ScoutView() {
   return (
     <div className={`scout-root${nav.active ? ' is-navigating' : ''}${directions.pick ? ' is-picking' : ''}`} style={{ position: 'relative', width: '100%', height: '100%' }}>
       {/* Map canvas */}
-      <div ref={mapRef} style={{ position: 'absolute', inset: 0, zIndex: 0 }} id="scout-map" />
+      <div style={{ position:'absolute', inset:0, zIndex:0 }} id="scout-map">
+        <FreeMapView initialCenter={TORONTO} controls={false} showTorontoCredit pins={EMPTY_PINS} onSelect={()=>{}}
+          location={directions.open || isPinningMode ? null : userLocation} onPick={handleMapClick}
+          onReady={onMapReady} onError={()=>setMapsFailed(true)} />
+      </div>
       {mapsFailed && <MapUnavailable hint="You can still browse FUZO's places in the list." />}
 
       {/* Search bar */}
@@ -1027,8 +799,9 @@ export default function ScoutView() {
                   const val = e.target.value;
                   setSearchQuery(val);
                   setShowSuggestions(true);
-                  if (searchTimerRef.current) clearTimeout(searchTimerRef.current);
-                  searchTimerRef.current = setTimeout(() => { fetchSuggestions(val); }, 300);
+                  if (!val || activePlaces.some(p=>matchesQuery(p,val))) lookup.clear();
+                  else lookup.search(val);
+                  if (!val) setLocalQuery('');
                 }}
                 onFocus={() => setShowSuggestions(true)}
                 onBlur={() => setTimeout(() => setShowSuggestions(false), 200)}
@@ -1036,7 +809,7 @@ export default function ScoutView() {
                 className="scout-search__input"
               />
               {searchQuery && (
-                <button type="button" onClick={() => { setSearchQuery(''); setShowSuggestions(false); }} className="scout-search__clear">
+                <button type="button" onClick={() => { setSearchQuery(''); setLocalQuery(''); lookup.clear(); setShowSuggestions(false); }} className="scout-search__clear">
                   <X size={18} />
                 </button>
               )}
@@ -1045,7 +818,7 @@ export default function ScoutView() {
               </button>
             </form>
             <div className="scout-search__divider" />
-            <button type="button" onClick={directions.openPlanner} className="scout-search__route-btn" aria-label="Directions" title="Directions">
+            <button type="button" onClick={()=>{setIsPinningMode(false); directions.openPlanner();}} className="scout-search__route-btn" aria-label="Directions" title="Directions">
               <div className="scout-search__route-icon">
                 <Navigation size={16} />
               </div>
@@ -1059,7 +832,14 @@ export default function ScoutView() {
                   key={i}
                   type="button"
                   onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => { setSearchQuery(sug.text); handleSearch(undefined, sug.text); }}
+                  onClick={() => { setShowSuggestions(false);
+                    lookup.clear();
+                    if (sug.place) { setSearchQuery(sug.text); handlePlaceSelect(sug.place); }
+                    else if (mapInstanceRef.current) {
+                      setSearchQuery('');
+                      mapInstanceRef.current.map.jumpTo({center:sug.point,zoom:13});
+                      fetchPlaces(mapInstanceRef.current);
+                    } }}
                   className="scout-suggestions__item"
                 >
                   <MapPin size={14} style={{ color: '#a8a29e', flexShrink: 0 }} />
@@ -1075,7 +855,7 @@ export default function ScoutView() {
         <div className="scout-legend">
           {(
             [
-              ['google', 'Nearby'],
+              ['nearby', 'Nearby'],
               ['fuzo', 'FUZO'],
               ['saved', 'Saved'],
             ] as const
@@ -1119,6 +899,7 @@ export default function ScoutView() {
         </button>
         <button
           onClick={() => setIsPinningMode(!isPinningMode)}
+          aria-pressed={isPinningMode}
           className={`scout-fab scout-fab--pin${isPinningMode ? ' is-active' : ''}`}
           title="Drop a Pin"
         >
@@ -1171,7 +952,7 @@ export default function ScoutView() {
           status={directions.status}
           alongWay={directions.alongWay}
           onAlongWayChange={directions.setAlongWay}
-          alongStatus={directions.alongStatus}
+          alongStatus={alongPlaces ? {status:'ready',places:alongPlaces} : {status:'off'}}
           onSelectPlace={setSelectedPlace}
           onRetry={directions.retry}
           onClose={closeDirections}
@@ -1184,14 +965,14 @@ export default function ScoutView() {
       <ScoutDiscoveryPanel
         places={shownPlaces}
         openSignal={panelOpenSignal}
-        sourceLabel={sourceView === 'all' ? undefined : sourceView === 'google' ? 'Nearby' : sourceView === 'fuzo' ? 'FUZO' : 'Saved'}
+        sourceLabel={sourceView === 'all' ? undefined : sourceView === 'nearby' ? 'Nearby' : sourceView === 'fuzo' ? 'FUZO' : 'Saved'}
         onClearSource={() => setSourceView('all')}
         onPlaceSelect={handlePlaceSelect}
         filter={filter}
         onFilterChange={setFilter}
         canLoadMore={!!nextPage}
         loadingMore={isLoadingMore}
-        onLoadMore={loadMorePlaces}
+        onLoadMore={()=>{ if (nextPage) void requestPage(nextPage); }}
         searched={!!searched}
         onClose={() => { }}
       />
@@ -1199,10 +980,12 @@ export default function ScoutView() {
 
       {selectedPlace && (
         <ScoutPlaceModal
-          place={selectedPlace}
+          key={selectedPlace.id}
+          onDirectoryChange={refreshCatalog}
+          place={activePlaces.find(p=>p.id===selectedPlace.id) ?? selectedPlace}
           modalTab={modalTab}
           setModalTab={setModalTab}
-          isLoadingDetails={isLoadingDetails}
+          isLoadingDetails={false}
           isSaved={savedPlaceIds.has(selectedPlace.id)}
           fuzoRestaurant={fuzoLinkFor(selectedPlace)}
           onClose={() => setSelectedPlace(null)}
@@ -1222,12 +1005,12 @@ export default function ScoutView() {
         </div>
       )}
 
-      {isAddPinModalOpen && (
+      {isAddPinModalOpen && createPortal(
         <ScoutAddPinModal
           initialCoordinates={addPinCoords}
           onClose={() => { setIsAddPinModalOpen(false); setAddPinCoords(undefined); }}
           onSuccess={() => { loadFuzo(); }}
-        />
+        />, document.body
       )}
     </div>
   );

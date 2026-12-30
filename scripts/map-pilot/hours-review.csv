@@ -1,0 +1,13 @@
+ID,Restaurant,Address,Review,Reference
+"toronto:001Vo000013Qk6QIAS","BOURBON ST GRILL","900 Dufferin St Unit-114 M6H 4A9","Confirm counter hours directly. Mall hours may differ.",""
+"toronto:9004920","EL CONVENTO RICO RESTAURANT AND CLUB","750 COLLEGE ST M6G 1C4","Reported closed. Hidden pending review.","https://torontodominicano.com/el-convento-rico-cierra-toronto/"
+"toronto:001Vo000013QhiSIAS","FANCY BURGER","565 Bloor St W M5S 1Y6","Confirm current trading name and schedule at this address.",""
+"toronto:001Vo000013QnC7IAK","DUNDAS SHAWARMA","768 Dundas St W M6J 1T8","Weekend service has multiple intervals. Do not merge across breaks.","https://restaurantguru.com/Dundas-Shawarma-Toronto"
+"toronto:001Vo000013QlFkIAK","BISTRO FIVE61","561 Avenue Rd M4V 2J8","Lunch and dinner service have separate intervals.","https://www.restaurantji.com/on/toronto/bistro-five61-/"
+"toronto:10798802","GO GRILL","267 COLLEGE ST M5T 1R6","Verify the College Street branch and schedule directly.",""
+"toronto:001Vo000013QktTIAS","AGO BISTRO","317 Dundas St W M5T 1G4","Bistro hours differ from gallery hours and include split service.","https://ago.ca/node/8565"
+"toronto:001Vo000013QnWUIA0","508 PIZZA NOVA","1 Blue Jays Way M5V 1J4","Confirm event-specific hours with Rogers Centre.",""
+"toronto:001Vo00001iKYuvIAG","FUUMI SUSHI","891 Bay St 5 M5S 3K6","Confirm Saturday opening time. Website lists midnight.","https://fuumisushi.ca/"
+"toronto:001Vo0000186QFdIAM","ASSEMBLY CHEF'S HALL - SUSHI KAWAMURA","111 Richmond St W M5H 2G4","Confirm vendor hours independently of the food hall.",""
+"toronto:001Vo000013QiaNIAS","BENTO SUSHI","80 Front St E M5E 1T4","Confirm unusually short morning-only schedule with this branch.","https://www.circulaire-en-ligne.ca/annuaire/ON/bento-sushi/toronto-80-front-street-east"
+"toronto:001Vo000013Ql6XIAS","ARCHEO TRATTORIA","55 Mill St M5A 3C4","Confirm public dining availability and event bookings.",""

@@ -15,12 +15,13 @@ const formatKm = (m: number) => (m < 1000 ? `${Math.round(m)} m` : `${(m / 1000)
 // Directions button opens the route from the user's location instead. The card link is a stretched overlay so the
 // button isn't nested inside it.
 export default function DashPlaceCard({ place, lens }: { place: DashPlace; lens: 'match' | 'distance' }) {
+  const status=place.fuzo?.status ?? place.directoryStatus;
   const body = (
     <>
       {place.image ? <img className="fz-dash-card__img" src={place.image} alt="" loading="lazy" /> : <span className="fz-dash-card__img fz-dash-card__img--empty" />}
       <span className="fz-dash-card__shade" />
 
-      {place.fuzo ? (
+      {place.illustrative ? <span className="fz-dash-card__chip">Illustrative photo</span> : place.fuzo ? (
         <span className="fz-dash-card__chip fz-dash-card__chip--gold">
           <Star size={11} fill="currentColor" /> On FUZO
         </span>
@@ -37,9 +38,9 @@ export default function DashPlaceCard({ place, lens }: { place: DashPlace; lens:
 
       <span className="fz-dash-card__body">
         <span className="fz-dash-card__title">{place.name}</span>
-        {place.fuzo?.status && (
+        {status && (
           <span className="fz-dash-card__status">
-            <StatusPill status={place.fuzo.status} onDark />
+            <StatusPill status={status} onDark />
           </span>
         )}
         <span className="fz-dash-card__meta">
@@ -50,7 +51,7 @@ export default function DashPlaceCard({ place, lens }: { place: DashPlace; lens:
           )}
           <span className="fz-dash-card__sub">
             {place.fuzo && lens === 'distance' && Number.isFinite(place.distanceMeters) ? `${formatKm(place.distanceMeters)} · ` : ''}
-            {place.vicinity}
+            {place.matchesTaste && (place.illustrative || place.fuzo) ? 'Your taste · ' : ''}{place.vicinity}
           </span>
         </span>
       </span>
