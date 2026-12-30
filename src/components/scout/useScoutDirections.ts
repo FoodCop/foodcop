@@ -1,10 +1,10 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
-import { PlacesService, type TravelMode } from '@/lib/services/placesService';
-import { isGooglePlaceId } from '@/lib/maps/placeLinks';
-import { toScoutPlace } from '@/lib/scout/scoutLogic';
-import { googleMessage } from '@/lib/google/limits';
+import type { TravelMode } from '@/lib/services/placesService';
+import type { FreeMap } from '@/lib/maps/freeMap';
+import { geoQuery } from '@/lib/maps/geoClient';
+import type { Marker } from 'maplibre-gl';
 import type { ScoutPlace } from '@/types/scout';
 
 // Directions on Scout, like Google Maps (this replaced the old Route Planner):
@@ -17,7 +17,6 @@ import type { ScoutPlace } from '@/types/scout';
 export type DirTarget = { name: string; lat?: number; lng?: number; placeId?: string };
 export type DirFrom =
   | { kind: 'gps' }
-  | { kind: 'place'; name: string; placeId: string }
   /** A spot pinned on the map. */
   | { kind: 'point'; name: string; lat: number; lng: number };
 
@@ -39,57 +38,21 @@ export type DirStatus =
 
 export type AlongStatus = { status: 'off' } | { status: 'loading' } | { status: 'error'; message: string } | { status: 'ready'; places: ScoutPlace[] };
 
-// Just the bits of the Maps JS API used here.
-type MapsOverlay = { setMap: (map: unknown) => void };
-type MapsPoint = { lat: () => number; lng: () => number };
-type MapsApi = {
-  Polyline: new (opts: object) => MapsOverlay;
-  Geocoder: new () => Geocoder;
-  Marker: new (opts: object) => MapsOverlay;
-  LatLngBounds: new () => { extend: (p: unknown) => void };
-  SymbolPath: { CIRCLE: number };
-  geometry: { encoding: { decodePath: (encoded: string) => MapsPoint[] } };
-};
-type MapLike = {
-  fitBounds: (bounds: unknown, padding?: object) => void;
-  getCenter: () => MapsPoint;
-  panTo: (p: unknown) => void;
-  addListener: (event: string, fn: (e: { latLng?: unknown }) => void) => { remove: () => void };
-};
-type Geocoder = { geocode: (req: { location: LatLng }) => Promise<{ results?: Array<{ formatted_address?: string }> }> };
-
-/** Fit a route on the map, clear of the panel (its real height on phones) and the desktop card. */
-function fitRoute(map: MapLike, g: MapsApi, path: unknown[]) {
-  const bounds = new g.LatLngBounds();
-  path.forEach((p) => bounds.extend(p));
+function fitRoute(controller: FreeMap, path: LatLng[]) {
   const phone = window.innerWidth < 768;
+  const height = controller.map.getContainer().clientHeight;
   const sheet = document.querySelector<HTMLElement>('.scout-dir')?.offsetHeight ?? 330;
-  map.fitBounds(bounds, phone ? { top: 150, right: 40, bottom: sheet + 24, left: 40 } : { top: 160, right: 90, bottom: 60, left: 450 }); // top: floating navbar + search
+  controller.fit(path, phone
+    ? { top: Math.min(150, height * .25), right: 40, bottom: Math.min(sheet + 24, height * .6), left: 40 }
+    : { top: 160, right: 90, bottom: 60, left: 450 });
 }
-
-const mapsApi = () => (window as unknown as { google?: { maps?: MapsApi } }).google?.maps ?? null;
-
-type RawRoute = {
-  duration?: string;
-  distanceMeters?: number;
-  polyline?: { encodedPolyline?: string };
-  localizedValues?: { duration?: { text?: string }; distance?: { text?: string } };
-  legs?: Array<{
-    steps?: Array<{
-      navigationInstruction?: { instructions?: string; maneuver?: string };
-      localizedValues?: { distance?: { text?: string } };
-      distanceMeters?: number;
-      endLocation?: { latLng?: { latitude: number; longitude: number } };
-    }>;
-  }>;
-};
+const distance = (meters:number) => meters < 1000 ? Math.round(meters)+' m' : (meters/1000).toFixed(1)+' km';
 
 const MODE_LABEL: Record<TravelMode, string> = { DRIVE: 'car', TWO_WHEELER: 'bike', WALK: 'walking' };
 
-type Result = { key: string; route?: DirRoute; polyline?: string; error?: string };
-type Along = { key: string; places?: ScoutPlace[]; error?: string };
+type Result = { key: string; route?: DirRoute; error?: string };
 
-export function useScoutDirections(mapRef: RefObject<unknown>, isMapReady: boolean) {
+export function useScoutDirections(mapRef: RefObject<FreeMap | null>, isMapReady: boolean) {
   const [open, setOpen] = useState(false);
   const [target, setTargetState] = useState<DirTarget | null>(null);
   const [from, setFromState] = useState<DirFrom>({ kind: 'gps' });
@@ -99,19 +62,21 @@ export function useScoutDirections(mapRef: RefObject<unknown>, isMapReady: boole
   const [result, setResult] = useState<Result | null>(null);
   const [attempt, setAttempt] = useState(0);
   const [alongWay, setAlongWay] = useState(false);
-  const [along, setAlong] = useState<Along | null>(null);
   const [pick, setPick] = useState<PickState | null>(null);
-  const overlays = useRef<MapsOverlay[]>([]);
-  const lastPath = useRef<MapsPoint[]>([]);
+  const overlays = useRef<Marker[]>([]);
+  const lastPath = useRef<LatLng[]>([]);
   // The route's start dot - hidden while navigating (the live "you" dot takes over).
-  const startDot = useRef<MapsOverlay | null>(null);
+  const startDot = useRef<Marker | null>(null);
   // While navigating the map follows the user, so a reroute mustn't zoom out to the whole trip.
   const navigating = useRef(false);
 
   const clearDrawing = useCallback(() => {
-    overlays.current.forEach((o) => o.setMap(null));
+    overlays.current.forEach((o) => o.remove());
     overlays.current = [];
-  }, []);
+    lastPath.current = [];
+    startDot.current = null;
+    mapRef.current?.setRoute([]);
+  }, [mapRef]);
 
   const locate = useCallback(() => {
     if (!('geolocation' in navigator)) {
@@ -168,9 +133,7 @@ export function useScoutDirections(mapRef: RefObject<unknown>, isMapReady: boole
 
   /** Re-fit the route (after the panel folds or unfolds). */
   const refit = useCallback(() => {
-    const g = mapsApi();
-    const map = mapRef.current as MapLike | null;
-    if (g && map && lastPath.current.length) fitRoute(map, g, lastPath.current);
+    if (mapRef.current && lastPath.current.length) fitRoute(mapRef.current, lastPath.current);
   }, [mapRef]);
 
   /** Navigation went off route: plan again from where the user is now. */
@@ -182,26 +145,23 @@ export function useScoutDirections(mapRef: RefObject<unknown>, isMapReady: boole
   const setNavigating = useCallback(
     (on: boolean) => {
       navigating.current = on;
-      startDot.current?.setMap(on ? null : (mapRef.current as unknown));
+      if (on) startDot.current?.remove();
+      else if (mapRef.current) startDot.current?.addTo(mapRef.current.map);
     },
     [mapRef],
   );
 
   // ---- Choose on map: the user moves the map under a fixed centre pin ----
-  const geocodeSeq = useRef(0);
   const reverseGeocode = useCallback(async (p: LatLng): Promise<string | null> => {
-    const g = mapsApi();
-    if (!g?.Geocoder) return null;
     try {
-      const res = await new g.Geocoder().geocode({ location: p });
-      return res.results?.[0]?.formatted_address ?? null;
+      return (await geoQuery({action:'reverse',point:p}))[0]?.address ?? null;
     } catch {
       return null;
     }
   }, []);
   const centre = useCallback((): LatLng | null => {
-    const c = (mapRef.current as MapLike | null)?.getCenter();
-    return c ? { lat: c.lat(), lng: c.lng() } : null;
+    const c = mapRef.current?.map.getCenter();
+    return c ? { lat: c.lat, lng: c.lng } : null;
   }, [mapRef]);
 
   const startPick = useCallback((which: 'from' | 'to') => setPick({ which, address: null, loading: true }), []);
@@ -222,24 +182,26 @@ export function useScoutDirections(mapRef: RefObject<unknown>, isMapReady: boole
   // and a tap on the map moves the pin there.
   const picking = !!pick;
   useEffect(() => {
-    const map = mapRef.current as MapLike | null;
+    const map = mapRef.current?.map;
     if (!picking || !map) return;
+    let sequence = 0;
     const update = () => {
       const p = centre();
       if (!p) return;
-      const id = ++geocodeSeq.current;
-      setPick((cur) => (cur ? { ...cur, loading: true } : cur));
+      const id = ++sequence;
+      setPick((cur) => (cur ? { ...cur, address:null, loading: true } : cur));
       reverseGeocode(p).then((address) => {
-        if (id === geocodeSeq.current) setPick((cur) => (cur ? { ...cur, address, loading: false } : cur));
+        if (id === sequence) setPick((cur) => (cur ? { ...cur, address, loading: false } : cur));
       });
     };
-    const idle = map.addListener('idle', update);
-    const click = map.addListener('click', (e) => e.latLng && map.panTo(e.latLng));
+    const idle = map.on('moveend', update);
+    const click = map.on('click', (e) => map.panTo(e.lngLat));
     const first = window.setTimeout(update, 0); // the address for where the map already is
     return () => {
       window.clearTimeout(first);
-      idle.remove();
-      click.remove();
+      idle.unsubscribe();
+      click.unsubscribe();
+      sequence++;
     };
   }, [picking, mapRef, centre, reverseGeocode]);
 
@@ -248,15 +210,8 @@ export function useScoutDirections(mapRef: RefObject<unknown>, isMapReady: boole
     else setAttempt((a) => a + 1);
   }, [from.kind, gps, locate]);
 
-  const originParam: LatLng | string | null =
-    from.kind === 'gps' ? gps : from.kind === 'point' ? { lat: from.lat, lng: from.lng } : `place_id:${from.placeId}`;
-  const destParam: LatLng | string | null = !target
-    ? null
-    : isGooglePlaceId(target.placeId)
-      ? `place_id:${target.placeId}`
-      : typeof target.lat === 'number' && typeof target.lng === 'number'
-        ? { lat: target.lat, lng: target.lng }
-        : null;
+  const originParam = from.kind === 'gps' ? gps : {lat:from.lat,lng:from.lng};
+  const destParam = target?.lat != null && target.lng != null ? {lat:target.lat,lng:target.lng} : null;
   const key =
     open && originParam && destParam ? `${mode}|${JSON.stringify(originParam)}|${JSON.stringify(destParam)}|${attempt}` : null;
 
@@ -269,115 +224,50 @@ export function useScoutDirections(mapRef: RefObject<unknown>, isMapReady: boole
   // Fetch + draw the route whenever the trip (mode, from, to) changes.
   useEffect(() => {
     if (!key || !isMapReady) return;
-    const { originParam: o, destParam: d, target: t, from: f, mode: m } = trip.current;
+    const { originParam: o, destParam: d, target: t, mode: m } = trip.current;
     if (!o || !d || !t) return;
     let cancelled = false;
 
-    PlacesService.getDirections(o, d, m).then((res) => {
+    const abort = new AbortController();
+    const controller = mapRef.current;
+    if (!controller) return;
+    if (!navigating.current) clearDrawing();
+    geoQuery({ action:'route', start:o, end:d, mode:m === 'WALK' ? 'walk' : m === 'TWO_WHEELER' ? 'scooter' : 'drive' }, abort.signal).then(data => {
       if (cancelled) return;
-      const raw = (res.success ? res.data?.routes?.[0] : undefined) as RawRoute | undefined;
-      const encoded = raw?.polyline?.encodedPolyline;
-      if (!raw || !encoded) {
-        clearDrawing();
-        setResult({ key, error: googleMessage(res.code, `No ${MODE_LABEL[m]} route found to ${t.name}. Try another way to travel.`) });
-        return;
-      }
-
-      const g = mapsApi();
-      const decoded = g ? g.geometry.encoding.decodePath(encoded) : [];
+      const {path,seconds,meters} = data;
+      const minutes = Math.max(1,Math.round(seconds / 60));
       const route: DirRoute = {
-        duration: raw.localizedValues?.duration?.text || '',
-        distance: raw.localizedValues?.distance?.text || '',
-        seconds: parseInt(raw.duration || '0', 10) || 0,
-        meters: raw.distanceMeters ?? 0,
-        steps: (raw.legs?.[0]?.steps ?? [])
-          .map((s) => {
-            const e = s.endLocation?.latLng;
-            return {
-              text: s.navigationInstruction?.instructions || '',
-              maneuver: s.navigationInstruction?.maneuver || '',
-              distance: s.localizedValues?.distance?.text || '',
-              meters: s.distanceMeters ?? 0,
-              end: e ? { lat: e.latitude, lng: e.longitude } : undefined,
-            };
-          })
-          .filter((s) => s.text),
-        path: decoded.map((p) => ({ lat: p.lat(), lng: p.lng() })),
+        distance:distance(meters), meters, seconds, path,
+        duration: minutes < 60 ? minutes+' min' : Math.floor(minutes/60)+' h '+minutes%60+' min',
+        steps:data.steps.map(step=>({...step,distance:distance(step.meters)})),
       };
-
-      // Draw: a dark casing under a bright line, a white-ringed blue dot at the
-      // start and a pin at the end (ends come from the route itself, so a
-      // searched place with no coordinates still gets them).
-      const map = mapRef.current as MapLike | null;
       clearDrawing();
-      if (g && map) {
-        const path = decoded;
-        lastPath.current = path;
-        const first = path[0];
-        const last = path[path.length - 1] ?? first;
-        startDot.current = new g.Marker({
-          position: first,
-          map: navigating.current ? null : map,
-          zIndex: 1001,
-          title: f.kind === 'gps' ? 'Your location' : f.name,
-          icon: { path: g.SymbolPath.CIRCLE, scale: 8, fillColor: '#2f7de1', fillOpacity: 1, strokeColor: '#ffffff', strokeWeight: 3 },
-        });
-        overlays.current = [
-          new g.Polyline({ path, map, strokeColor: '#241f16', strokeOpacity: 0.35, strokeWeight: 10, zIndex: 1 }),
-          new g.Polyline({ path, map, strokeColor: '#2f7de1', strokeOpacity: 1, strokeWeight: 6, zIndex: 2 }),
-          startDot.current,
-          new g.Marker({ position: last, map, zIndex: 1002, title: t.name }),
-        ];
-        if (!navigating.current) fitRoute(map, g, path);
-      }
-      setResult({ key, route, polyline: encoded });
+      controller.setRoute(path);
+      lastPath.current = path;
+      startDot.current = controller.addMarker(path[0],{color:'#2f7de1'});
+      if (navigating.current) startDot.current.remove();
+      overlays.current = [startDot.current,controller.addMarker(path[path.length-1],{color:'#df4535'})];
+      if (!navigating.current) fitRoute(controller,path);
+      setResult({key,route});
+    }).catch(() => {
+      if (!cancelled) setResult({key,error:'No '+MODE_LABEL[m]+' route available to '+t.name+'. Try another travel mode or open external directions.'});
     });
-
-    return () => {
-      cancelled = true;
-    };
+    return () => { cancelled=true; abort.abort(); };
   }, [key, isMapReady, mapRef, clearDrawing]);
 
-  // "Food along the way": restaurants close to the route line.
-  const readyPolyline = result && result.key === key ? result.polyline : undefined;
-  useEffect(() => {
-    if (!alongWay || !readyPolyline || !key) return;
-    let cancelled = false;
-    PlacesService.searchAlongRoute(readyPolyline).then((res) => {
-      if (cancelled) return;
-      if (!res.success) {
-        setAlong({ key, error: googleMessage(res.code, "Couldn't load places along this route.") });
-        return;
-      }
-      const places = (res.data?.results ?? []).map((r, i) => toScoutPlace(r, i));
-      setAlong({ key, places });
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [alongWay, readyPolyline, key]);
-
-  // Closing (or leaving a route) takes the drawing off the map.
   useEffect(() => {
     if (!open || !target) clearDrawing();
   }, [open, target, clearDrawing]);
-  useEffect(() => clearDrawing, [clearDrawing]);
 
   let status: DirStatus;
   if (!open) status = { status: 'idle' };
   else if (!target) status = { status: 'pick' };
   else if (from.kind === 'gps' && !gps) {
     status = locating === 'denied' || locating === 'unavailable' ? { status: 'no-location', denied: locating === 'denied' } : { status: 'locating' };
-  } else if (!result || result.key !== key) status = { status: 'routing' };
+  } else if (!key) status = {status:'error',message:'Choose a destination on the map.'};
+  else if (!result || result.key !== key) status = { status: 'routing' };
   else if (result.error || !result.route) status = { status: 'error', message: result.error || 'Could not find a route.' };
   else status = { status: 'ready', route: result.route };
-
-  let alongStatus: AlongStatus = { status: 'off' };
-  if (alongWay && status.status === 'ready') {
-    if (!along || along.key !== key) alongStatus = { status: 'loading' };
-    else if (along.error) alongStatus = { status: 'error', message: along.error };
-    else alongStatus = { status: 'ready', places: along.places ?? [] };
-  }
 
   return {
     open,
@@ -389,7 +279,6 @@ export function useScoutDirections(mapRef: RefObject<unknown>, isMapReady: boole
     status,
     alongWay,
     setAlongWay,
-    alongStatus,
     start,
     openPlanner,
     setTarget,

@@ -13,7 +13,7 @@ import { ChipField } from './ChipField';
 // A restaurant that isn't on the map yet (client, 2026-10-14; plan Phase 7):
 // name, map pin, category, business identity, cuisine, price, hours and
 // contact. While the user types, places with a similar name within ~150 m
-// (FUZO or Google) are shown so they can post there instead; the database
+// (FUZO or Geoapify) are shown so they can post there instead; the database
 // refuses duplicates too. Once posted it shows on Scout as "Community Added"
 // until the community votes on it.
 
@@ -164,7 +164,7 @@ export function NewRestaurantForm({ value, onChange, photoSpot, onUseExisting }:
                     <MapPin size={16} aria-hidden="true" />
                     <span>
                       <strong>{d.name}</strong>
-                      <span>{d.kind === 'google' ? d.address || 'On Google Maps' : d.kind === 'restaurant' ? 'On FUZO' : 'Community Added'}</span>
+                      <span>{d.kind === 'nearby' ? d.address || 'Nearby listing' : d.kind === 'restaurant' ? 'On FUZO' : 'Community Added'}</span>
                       <span className="cf-dupes__use">Use this place</span>
                     </span>
                   </button>
@@ -279,7 +279,7 @@ export function NewRestaurantForm({ value, onChange, photoSpot, onUseExisting }:
           onClose={() => setPinOpen(false)}
           onConfirm={({ lat, lng, address }) => {
             setPinOpen(false);
-            const isCoords = /^-?\d/.test(address);
+            const isCoords = /^-?\d+(?:\.\d+)?,\s*-?\d+(?:\.\d+)?$/.test(address);
             onChange({ lat, lng, address: isCoords ? value.address : address });
           }}
         />

@@ -104,6 +104,8 @@ export function fieldsOfCard(card: FoodCardRecord): PostFields {
     place:
       hasPlace && !newPlace
         ? {
+            // Restaurant posts accept only listed venues or a separate new_place draft.
+            listed: card.card_type === 'RESTAURANT_PHOTO' && !!card.place_name,
             placeId: card.place_id ?? null,
             name: card.place_name ?? null,
             address: card.address ?? null,

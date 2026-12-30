@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FUZO Scout · Toronto</title>
+<link rel="stylesheet" href="/map.css">
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#faf9f4;color:#22241f;font:14px Arial,sans-serif;display:grid;height:100dvh;grid-template:66px minmax(0,1fr)/min(385px,36vw) 1fr}
+header,nav,footer,.row{display:flex;align-items:center;gap:12px}
+header{grid-column:1/-1;background:#f1c74d;padding:0 24px}
+header img{width:86px;max-height:46px;object-fit:contain}
+header b{font-size:19px;border-left:1px solid #846d32;padding-left:14px}
+header span{margin-left:auto;font-weight:bold}
+aside{display:flex;flex-direction:column;min-height:0;background:white}
+section{padding:20px 20px 10px}
+h1{font-size:29px;letter-spacing:-1px;margin:0 0 14px}
+input,button{font:inherit;color:inherit;border:1px solid #deded6;background:white;padding:11px 14px;border-radius:22px}
+input{width:100%;background:#f8f8f5}
+button{cursor:pointer;font-weight:bold}
+button:hover,.row:hover,.selected{background:#fff5cf}
+nav{margin-top:12px;gap:6px}
+nav button{font-size:13px;padding:9px 11px}
+nav button[aria-pressed=true]{background:#242820;color:white}
+#list{overflow:auto;flex:1}
+.row{width:100%;border:0;border-radius:0;text-align:left;border-top:1px solid #eee;padding:16px 20px;line-height:1.4}
+.row i{background:#f1c74d;border-radius:50%;padding:8px;min-width:34px;text-align:center;font-style:normal}
+small{display:block;font-weight:400;color:#63645d;margin-top:4px}
+footer{padding:12px 18px;font-size:11px;line-height:1.5;background:#faf9f4}
+a{color:inherit}
+main{position:relative;min-height:0}
+#map{position:absolute;inset:0}
+#gps{position:absolute;top:14px;left:145px}#reset{position:absolute;top:14px;left:14px;box-shadow:0 2px 9px #0002}
+#status{font-size:12px;line-height:1.5;margin:12px 0 0}
+.maplibregl-popup-content{border-radius:14px;padding:16px 25px 16px 16px}
+.maplibregl-popup-close-button{padding:4px}
+@media(max-width:730px){
+body{grid-template:50px 40dvh minmax(0,1fr)/100%}
+main{grid-row:2}
+header{padding:0 12px;font-size:12px}
+section{padding:10px 14px}
+h1{display:none}
+.row{padding:11px 14px}
+nav,#status{margin-top:7px}
+footer{padding:6px 12px}
+}
+</style></head>
+<body>
+<header><img src="/logo.png" alt="FUZO"><b>Scout</b><span>Toronto, ON · Pilot</span></header>
+<aside><section>
+<h1>Explore Toronto</h1>
+<input type="search" id="query" placeholder="Find a restaurant or street" aria-label="Search current results">
+<nav><button id="local" aria-pressed="true">City sample</button><button id="nearby" disabled>Geoapify · 1 km</button></nav>
+<p id="status" role="status">Loading Toronto…</p>
+</section>
+<div id="list"></div>
+<footer><span>Contains information licensed under the <a href="https://open.toronto.ca/open-data-license/">Open Government Licence – Toronto</a>. <a href="https://open.toronto.ca/dataset/dinesafe/">DineSafe</a> · Listings unverified. <a href="https://www.geoapify.com/">Powered by Geoapify</a> for nearby searches. © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a></span></footer>
+</aside>
+<main><div id="map"></div><button id="reset">↗ Fit results</button><button id="gps" disabled>Locate me</button></main>
+<script src="/map.js"></script><script src="/pilot.js" type="module"></script>
+</body></html>
+
+

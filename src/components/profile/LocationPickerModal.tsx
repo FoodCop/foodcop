@@ -2,11 +2,11 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { getGoogleMaps } from '@/types/scout';
-import { useMapsFailed } from '@/lib/maps/mapsHealth';
+import FreeMapView from '@/components/maps/FreeMapView';
+import { currentLocation, type FreeMap, type Point } from '@/lib/maps/freeMap';
+import { geoQuery } from '@/lib/maps/geoClient';
 import { MapUnavailable } from '@/components/maps/MapUnavailable';
 
-const MAPS_API_KEY = process.env.NEXT_PUBLIC_GOOGLE_MAPS_API_KEY ?? '';
 
 // Toronto - matches the "Toronto, ON" placeholder onboarding already uses
 // for its plain-text location field, so a user with no prior pin lands
@@ -16,7 +16,7 @@ const DEFAULT_CENTER = { lat: 43.6532, lng: -79.3832 };
 interface LocationPickerModalProps {
   initialLat?: number | null;
   initialLng?: number | null;
-  onConfirm: (result: { lat: number; lng: number; address: string }) => void;
+  onConfirm: (result: { lat: number; lng: number; address: string; area?: string }) => void;
   onClose: () => void;
   /** Heading; defaults to "Set your location". */
   title?: string;
@@ -24,113 +24,58 @@ interface LocationPickerModalProps {
   zIndex?: number;
 }
 
-// Click-or-drag-to-pin location picker, reusing the same google.maps
-// init/cleanup pattern as ProfileFoodMap.tsx and Scout - draggable marker +
-// map-click both move the pin, "Detect my location" uses the browser
-// Geolocation API, and confirming reverse-geocodes the pin via
-// google.maps.Geocoder so the caller gets a real address string, not just
-// raw coordinates.
 export default function LocationPickerModal({ initialLat, initialLng, onConfirm, onClose, title = 'Set your location', zIndex = 1080 }: LocationPickerModalProps) {
-  const mapRef = useRef<HTMLDivElement>(null);
-  const mapsFailed = useMapsFailed();
-  const mapInstanceRef = useRef<any>(null);
-  const markerRef = useRef<any>(null);
-  const positionRef = useRef(
-    initialLat != null && initialLng != null ? { lat: initialLat, lng: initialLng } : DEFAULT_CENTER,
+  const controller = useRef<FreeMap | null>(null);
+  const [mapsFailed, setMapsFailed] = useState(false);
+  const [position, setPosition] = useState<Point | null>(
+    initialLat != null && initialLng != null ? { lat:initialLat, lng:initialLng } : null,
   );
   const [isLocating, setIsLocating] = useState(false);
   const [isConfirming, setIsConfirming] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const pending = useRef<AbortController | null>(null);
+  const sequence = useRef(0);
 
-  useEffect(() => {
-    if (!mapRef.current || !MAPS_API_KEY) return;
-    let cancelled = false;
-
-    const initMap = async () => {
-      const google = getGoogleMaps();
-      if (!google) {
-        setTimeout(() => {
-          if (!cancelled) initMap();
-        }, 500);
-        return;
-      }
-      if (cancelled || !mapRef.current) return;
-
-      const map = new google.Map(mapRef.current, {
-        center: positionRef.current,
-        zoom: 12,
-        disableDefaultUI: true,
-        streetViewControl: false,
-        mapTypeControl: false,
-        fullscreenControl: false,
-      });
-      const marker = new google.Marker({ position: positionRef.current, map, draggable: true });
-      marker.addListener('dragend', () => {
-        const pos = marker.getPosition?.();
-        if (pos) positionRef.current = { lat: pos.lat(), lng: pos.lng() };
-      });
-      map.addListener('click', (e: any) => {
-        if (!e?.latLng) return;
-        const next = { lat: e.latLng.lat(), lng: e.latLng.lng() };
-        marker.setPosition(next);
-        positionRef.current = next;
-      });
-      mapInstanceRef.current = map;
-      markerRef.current = marker;
-    };
-
-    initMap();
-
-    return () => {
-      cancelled = true;
-      const google = getGoogleMaps();
-      if (markerRef.current) markerRef.current.setMap(null);
-      if (mapInstanceRef.current && google?.event) google.event.clearInstanceListeners(mapInstanceRef.current);
-      mapInstanceRef.current = null;
-      markerRef.current = null;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+  useEffect(() => () => {
+    pending.current?.abort();
+    sequence.current++;
   }, []);
 
-  const handleDetectLocation = () => {
-    if (!navigator.geolocation) {
-      setError('Location detection is not supported by this browser.');
-      return;
-    }
+  function pick(point: Point) {
+    if (isConfirming) return;
+    sequence.current++;
+    setIsLocating(false);
+    setError(null);
+    setPosition(point);
+  }
+
+  async function handleDetectLocation() {
+    const id = ++sequence.current;
     setIsLocating(true);
     setError(null);
-    navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        const next = { lat: pos.coords.latitude, lng: pos.coords.longitude };
-        positionRef.current = next;
-        markerRef.current?.setPosition(next);
-        mapInstanceRef.current?.panTo(next);
-        mapInstanceRef.current?.setZoom(15);
-        setIsLocating(false);
-      },
-      () => {
-        setError('Could not detect your location. Check your browser permissions.');
-        setIsLocating(false);
-      },
-      { enableHighAccuracy: true, timeout: 10000 },
-    );
-  };
-
-  const handleConfirm = () => {
-    const google = getGoogleMaps();
-    const { lat, lng } = positionRef.current;
-    if (!google) {
-      onConfirm({ lat, lng, address: `${lat.toFixed(5)}, ${lng.toFixed(5)}` });
-      return;
+    try {
+      const next = await currentLocation();
+      if (id !== sequence.current) return;
+      pick(next);
+      controller.current?.map.easeTo({center:next,zoom:14});
+    } catch {
+      if (id !== sequence.current) return;
+      setError('Could not detect your location. Check your browser permissions.');
+      setIsLocating(false);
     }
+  }
+
+  async function handleConfirm() {
+    if (!position || isConfirming) return;
     setIsConfirming(true);
-    const geocoder = new google.Geocoder();
-    geocoder.geocode({ location: { lat, lng } }, (results: any, status: string) => {
-      setIsConfirming(false);
-      const address = status === 'OK' && results?.[0]?.formatted_address ? results[0].formatted_address : `${lat.toFixed(5)}, ${lng.toFixed(5)}`;
-      onConfirm({ lat, lng, address });
-    });
-  };
+    const {lat,lng} = position;
+    const abort = new AbortController();
+    pending.current = abort;
+    const [match] = await geoQuery({action:'reverse',point:position},abort.signal).catch(()=>[]);
+    if (abort.signal.aborted) return;
+    setIsConfirming(false);
+    onConfirm({lat,lng,area:match?.area,address:match?.address || lat.toFixed(5)+', '+lng.toFixed(5)});
+  }
 
   return createPortal(
     <div className="modal show d-block" tabIndex={-1} style={{ backgroundColor: 'rgba(0,0,0,0.5)', zIndex }}>
@@ -140,21 +85,24 @@ export default function LocationPickerModal({ initialLat, initialLng, onConfirm,
             <h6 className="fw-bold mb-0">{title}</h6>
             <button type="button" className="btn-close" onClick={onClose} aria-label="Close" />
           </div>
-          {MAPS_API_KEY ? (
-            <div style={{ position: 'relative' }}>
-              <div ref={mapRef} style={{ width: '100%', height: '360px' }} />
-              {mapsFailed && <MapUnavailable hint="You can still use your current location below." />}
-            </div>
-          ) : (
-            <div className="text-center text-muted py-5 bg-light">Maps isn&rsquo;t configured.</div>
-          )}
+          <div style={{position:'relative',height:360,pointerEvents:isConfirming ? 'none' : undefined}}>
+            <FreeMapView initialCenter={position ?? DEFAULT_CENTER} location={position ?? DEFAULT_CENTER}
+              controls={false} draggable pins={[]} onSelect={()=>{}} onPick={pick}
+              onReady={instance=>{
+                controller.current = instance;
+                setMapsFailed(false);
+                if (position) instance.map.jumpTo({center:position,zoom:14});
+              }}
+              onError={()=>setMapsFailed(true)} />
+            {mapsFailed && <MapUnavailable hint="You can still use your current location below." />}
+          </div>
           <div className="p-3">
             {error && <div className="alert alert-danger small py-2 mb-2">{error}</div>}
             <button
               type="button"
               className="btn btn-sm btn-outline-secondary w-100 mb-2"
               onClick={handleDetectLocation}
-              disabled={isLocating || !MAPS_API_KEY}
+              disabled={isLocating || isConfirming}
             >
               {isLocating ? 'Detecting…' : '📍 Detect my location'}
             </button>
@@ -164,7 +112,7 @@ export default function LocationPickerModal({ initialLat, initialLng, onConfirm,
             <button type="button" className="btn btn-outline-secondary flex-fill" onClick={onClose}>
               Cancel
             </button>
-            <button type="button" className="btn btn-primary flex-fill fw-bold" onClick={handleConfirm} disabled={isConfirming || !MAPS_API_KEY}>
+            <button type="button" className="btn btn-primary flex-fill fw-bold" onClick={handleConfirm} disabled={isConfirming || isLocating || !position}>
               {isConfirming ? 'Saving…' : 'Use this location'}
             </button>
           </div>

@@ -2,15 +2,17 @@
 
 import React, { useState, useEffect, useRef } from 'react';
 import {
-  X, MapPin, ChevronRight, ChevronLeft, Star,
-  Upload, Clock, Check, Loader2, Search, Trash2, Plus
+  X, ChevronRight, Star,
+  Clock, Check, Loader2, Search, Trash2, Plus
 } from 'lucide-react';
-import { getGoogleMaps } from '@/types/scout';
+import FreeMapView from '@/components/maps/FreeMapView';
+import { geoQuery } from '@/lib/maps/geoClient';
+import { usePlaceSearch } from './usePlaceSearch';
+import type { Point } from '@/lib/maps/freeMap';
 import { createClient } from '@/lib/supabase/client';
 import { foodCardService } from '@/lib/services/foodCardService';
 import { FlavorSliders } from '@/components/create/shared/FlavorSliders';
 import { TagChips } from '@/components/create/shared/TagChips';
-import { useMapsFailed } from '@/lib/maps/mapsHealth';
 import { MapUnavailable } from '@/components/maps/MapUnavailable';
 import { DEFAULT_FLAVOR, emptyCardTags, TYPE_META, type CardTags, type FlavorVector, type FoodCardType } from '@/lib/types/foodCard';
 
@@ -48,9 +50,10 @@ export const ScoutAddPinModal = ({ onClose, onSuccess, initialCoordinates, cardT
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const [coordinates, setCoordinates] = useState(initialCoordinates || { lat: 40.7128, lng: -74.0060 });
-  const [address, setAddress] = useState('');
-  const [placeId, setPlaceId] = useState<string | null>(null);
+  const [coordinates, setCoordinates] = useState(initialCoordinates || { lat: 43.6532, lng: -79.3832 });
+  const [address, setAddress] = useState(initialCoordinates
+    ? initialCoordinates.lat.toFixed(5)+', '+initialCoordinates.lng.toFixed(5) : '');
+  const [needsPin,setNeedsPin] = useState(false);
   const [identity, setIdentity] = useState({ name: '', cuisine: '' });
   const [photos, setPhotos] = useState<string[]>([]);
   const [tags, setTags] = useState<CardTags>(emptyCardTags());
@@ -69,133 +72,48 @@ export const ScoutAddPinModal = ({ onClose, onSuccess, initialCoordinates, cardT
     }
   });
 
-  const mapRef = useRef<HTMLDivElement>(null);
-  const mapsFailed = useMapsFailed();
-  const mapInstanceRef = useRef<any>(null);
-  const markerRef = useRef<any>(null);
-  const autocompleteInputRef = useRef<HTMLInputElement>(null);
-  const autocompleteRef = useRef<any>(null);
-
-  // Step 0: Autocomplete
-  useEffect(() => {
-    if (currentStep === 0 && autocompleteInputRef.current) {
-      const google = getGoogleMaps();
-      if (!google || !google.places) return;
-
-      const autocomplete = new google.places.Autocomplete(autocompleteInputRef.current, {
-        fields: ['formatted_address', 'geometry', 'name', 'place_id'],
-        types: ['establishment', 'geocode']
-      });
-
-      autocomplete.addListener('place_changed', () => {
-        const place = autocomplete.getPlace();
-        if (place.geometry && place.geometry.location) {
-          const lat = place.geometry.location.lat();
-          const lng = place.geometry.location.lng();
-          setCoordinates({ lat, lng });
-          setAddress(place.formatted_address || place.name || '');
-          setPlaceId(place.place_id || null);
-          if (place.name) {
-            setIdentity(prev => ({ ...prev, name: place.name }));
-          }
-          setCurrentStep(1);
-        }
-      });
-
-      autocompleteRef.current = autocomplete;
-    }
-  }, [currentStep]);
+  const {search,suggestions,clear} = usePlaceSearch(coordinates);
+  const [mapsFailed,setMapsFailed] = useState(false);
+  const request = useRef(0);
+  function choose(point:Point, label:string) {
+    clear();
+    setNeedsPin(!label);
+    request.current++;
+    setError(null);
+    setCoordinates({lat:point.lat,lng:point.lng});
+    setAddress(label);
+    setCurrentStep(1);
+  }
+  async function pick(point:Point) {
+    setNeedsPin(false);
+    const id = ++request.current;
+    setCoordinates(point);
+    setAddress(point.lat.toFixed(5)+', '+point.lng.toFixed(5));
+    try {
+      const result = await geoQuery({action:'reverse',point});
+      if (id===request.current && result[0]) setAddress(result[0].address);
+    } catch { /* Coordinates are enough for a manually selected spot. */ }
+  }
+  useEffect(()=>{
+    if (!initialCoordinates) return;
+    const id = ++request.current;
+    const controller = new AbortController();
+    geoQuery({action:'reverse',point:initialCoordinates},controller.signal).then(matches=>{
+      if (id===request.current && matches[0]) setAddress(matches[0].address);
+    }).catch(()=>{ /* Keep the coordinates if offline. */ });
+    return () => controller.abort();
+  },[initialCoordinates]);
 
   const handleManualSearch = async () => {
-    if (!address) return;
+    if (!address.trim()) return;
     setIsLoading(true);
-    const google = getGoogleMaps();
-    if (!google) return;
-
-    const geocoder = new google.Geocoder();
     try {
-      const response = await geocoder.geocode({ address });
-      if (response.results?.[0]) {
-        const { lat, lng } = response.results[0].geometry.location;
-        setCoordinates({ lat: lat(), lng: lng() });
-        setAddress(response.results[0].formatted_address);
-        setCurrentStep(1);
-      } else {
-        setError('Could not find this location.');
-      }
-    } catch (err) {
-      setError('Geocoding service failed.');
-    } finally {
-      setIsLoading(false);
-    }
+      const [match] = await geoQuery({action:'geocode',text:address});
+      if (match) choose(match,match.address);
+      else setError('Could not find this location.');
+    } catch { setError('Address search unavailable. Choose a spot on the map.'); }
+    finally { setIsLoading(false); }
   };
-
-  // Step 1: Map pinning
-  useEffect(() => {
-    if (currentStep === 1 && mapRef.current && !mapInstanceRef.current) {
-      const google = getGoogleMaps();
-      if (!google) return;
-
-      const map = new google.Map(mapRef.current, {
-        center: coordinates,
-        zoom: 15,
-        disableDefaultUI: true,
-        styles: [
-          { featureType: 'landscape' as any, elementType: 'all', stylers: [{ color: '#1c1c1c' }] },
-          { featureType: 'water' as any, elementType: 'all', stylers: [{ color: '#000000' }] },
-          { featureType: 'road' as any, elementType: 'all', stylers: [{ color: '#2c2c2c' }] },
-          { featureType: 'poi' as any, elementType: 'all', stylers: [{ visibility: 'off' }] },
-        ]
-      });
-
-      const marker = new google.Marker({
-        position: coordinates,
-        map,
-        draggable: true,
-        animation: google.Animation.DROP,
-        icon: {
-          path: google.SymbolPath.BACKWARD_CLOSED_ARROW,
-          scale: 10,
-          fillColor: '#f2a93b',
-          fillOpacity: 1,
-          strokeColor: '#ffffff',
-          strokeWeight: 2,
-        }
-      });
-
-      const geocoder = new google.Geocoder();
-      const updateAddress = async (pos: { lat: number; lng: number }) => {
-        try {
-          const res = await geocoder.geocode({ location: pos });
-          if (res.results?.[0]) setAddress(res.results[0].formatted_address);
-        } catch (e) { }
-      };
-
-      marker.addListener('dragend', () => {
-        const pos = marker.getPosition();
-        const newPos = { lat: pos.lat(), lng: pos.lng() };
-        setCoordinates(newPos);
-        updateAddress(newPos);
-      });
-
-      map.addListener('click', (e: any) => {
-        const newPos = { lat: e.latLng.lat(), lng: e.latLng.lng() };
-        marker.setPosition(newPos);
-        setCoordinates(newPos);
-        updateAddress(newPos);
-      });
-
-      mapInstanceRef.current = map;
-      markerRef.current = marker;
-    }
-  }, [currentStep]);
-
-  useEffect(() => {
-    if (mapInstanceRef.current && markerRef.current) {
-      mapInstanceRef.current.panTo(coordinates);
-      markerRef.current.setPosition(coordinates);
-    }
-  }, [coordinates]);
 
   // Submit — routes through foodCardService so this Restaurant-family card
   // lands in food_cards (with flavor_profile + tags, like every other card
@@ -220,7 +138,7 @@ export const ScoutAddPinModal = ({ onClose, onSuccess, initialCoordinates, cardT
           caption: details.review,
           tags: finalTags,
           flavorProfile,
-          placeId,
+          placeId: null,
           lat: coordinates.lat,
           lng: coordinates.lng,
           address,
@@ -234,8 +152,8 @@ export const ScoutAddPinModal = ({ onClose, onSuccess, initialCoordinates, cardT
       } else {
         throw new Error(result.error || 'Failed to save discovery');
       }
-    } catch (err: any) {
-      setError(err.message);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not save discovery');
     } finally {
       setIsLoading(false);
     }
@@ -285,16 +203,16 @@ export const ScoutAddPinModal = ({ onClose, onSuccess, initialCoordinates, cardT
               <div className="scout-wizard__search-field">
                 <Search size={20} />
                 <input
-                  ref={autocompleteInputRef}
                   autoFocus
-                  placeholder="e.g. Nobu New York or 123 Main St"
+                  placeholder="e.g. Nobu Toronto or 123 Main St"
                   value={address}
-                  onChange={(e) => setAddress(e.target.value)}
+                  onChange={(e) => { request.current++; setAddress(e.target.value); search(e.target.value); }}
                   className="scout-wizard__search-input"
                 />
               </div>
               <p className="scout-wizard__hint" style={{ textAlign: 'center' }}>
-                Start typing to see suggestions.
+                <button type="button" className="scout-wizard__back" onClick={()=>choose(coordinates,'')}>Choose on map</button>
+                {suggestions.map(p=><button key={p.placeId} type="button" className="scout-suggestions__item" onClick={()=>choose(p,p.text)}>{p.text}</button>)}
               </p>
             </div>
             <button
@@ -310,14 +228,18 @@ export const ScoutAddPinModal = ({ onClose, onSuccess, initialCoordinates, cardT
         {/* STEP 1: PINPOINT */}
         {currentStep === 1 && (
           <div className="scout-wizard__map">
-            <div ref={mapRef} className="scout-wizard__map-canvas" />
+            <div className="scout-wizard__map-canvas">
+              <FreeMapView initialCenter={coordinates} pins={[]} draggable location={needsPin ? null : coordinates}
+                onReady={controller=>{setMapsFailed(false); controller.map.setZoom(15);}}
+                onSelect={()=>{}} onError={()=>setMapsFailed(true)} onPick={pick} />
+            </div>
             {mapsFailed && <MapUnavailable hint="You can't place a pin until the map is back." />}
             <div className="scout-wizard__map-overlay">
               <div className="scout-wizard__map-overlay-inner">
-                <p className="scout-wizard__address">{address}</p>
+                <p className="scout-wizard__address">{needsPin ? 'Tap the map to choose a spot' : address}</p>
                 <div className="scout-wizard__nav-row">
                   <button onClick={() => setCurrentStep(0)} className="scout-wizard__back">Back</button>
-                  <button onClick={() => setCurrentStep(2)} className="scout-wizard__next">Next: Identity</button>
+                  <button disabled={mapsFailed || needsPin} onClick={() => setCurrentStep(2)} className="scout-wizard__next">Next: Identity</button>
                 </div>
               </div>
             </div>
@@ -399,7 +321,7 @@ export const ScoutAddPinModal = ({ onClose, onSuccess, initialCoordinates, cardT
                       try {
                         const img = await readImageFileAsDataUrl(file);
                         setPhotos(prev => [...prev, img]);
-                      } catch (err) { }
+                      } catch { setError('Could not read this photo.'); }
                     }
                   }} />
                 </label>

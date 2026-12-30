@@ -91,6 +91,10 @@ export default function AdminDashboardView() {
                 </li>
               ))}
             </ul>
+            <Link href="/admin/restaurants" className="fz-admin-link mb-3">
+              <span><strong>Restaurant directory</strong><span>Add restaurants, manage photos and hours</span></span>
+              <ChevronRight size={20} aria-hidden="true" />
+            </Link>
             <Link href="/admin/verification" className="fz-admin-link">
               <span>
                 <strong>Business verification</strong>

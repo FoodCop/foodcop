@@ -1662,6 +1662,11 @@
 // client's reference (light blue sea, soft grey land, dark dots).
 // ============================================================================
 .fz-world-map {
+  .maplibregl-ctrl-bottom-right {
+    max-width: calc(100% - 105px);
+    .maplibregl-ctrl-attrib { font-size: 10px; line-height: 1.25; }
+  }
+
   position: relative;
   border-radius: 22px;
   overflow: hidden;

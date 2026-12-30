@@ -1,9 +1,9 @@
 'use client';
 
-import { placePhotoPath } from '@/lib/google/photos';
 import React from 'react';
 import { X, Star, Clock, MapPin, Bookmark, Share2, Navigation, Globe, Phone, Check, ChevronDown, Utensils, Footprints } from 'lucide-react';
 import Link from 'next/link';
+import BranchCommunity from './BranchCommunity';
 import VerifiedBadge from '@/components/business/VerifiedBadge';
 import type { ScoutPlace } from '@/types/scout';
 import { useFocusTrap } from '@/hooks/useFocusTrap';
@@ -17,6 +17,7 @@ import { CommunityPlaceStrip } from './CommunityPlaceStrip';
 
 interface ScoutPlaceModalProps {
   place: ScoutPlace;
+  onDirectoryChange:()=>void;
   modalTab: string;
   setModalTab: (tab: string) => void;
   isLoadingDetails: boolean;
@@ -41,6 +42,7 @@ const timeAgo = (iso: string) => {
 
 export const ScoutPlaceModal = ({
   place: rawPlace,
+  onDirectoryChange,
   modalTab,
   setModalTab,
   isLoadingDetails,
@@ -54,6 +56,7 @@ export const ScoutPlaceModal = ({
 
   // FUZO restaurants: their own details (owner's Dashboard), menu photos and
   // FUZO reviews come first; Google's data only fills what's missing.
+  const branch=/^(toronto:|directory:)/.test(rawPlace.id);
   const restaurantId = fuzoRestaurant?.restaurantId;
   const { profile: fuzoProfile, summary: fuzoSummary } = useRestaurant(restaurantId, !!restaurantId && !rawPlace.isNewFind);
   const [fuzoReviews, setFuzoReviews] = React.useState<RestaurantReview[]>([]);
@@ -135,11 +138,11 @@ export const ScoutPlaceModal = ({
 
   const containerRef = useFocusTrap(true);
   // A FUZO photo if there is one, otherwise the place's one Google photo (loaded only here).
-  const heroSrc = place.img || (place.photoRef ? placePhotoPath(place.photoRef) : '');
+  const heroSrc = place.img || '';
   const [failedHero, setFailedHero] = React.useState<string | null>(null);
   const [editedName, setEditedName] = React.useState(place.name);
-  const [editedCat, setEditedCat] = React.useState(place.cat);
-  const [editedNotes, setEditedNotes] = React.useState('');
+  const [editedCat] = React.useState(place.cat);
+  const editedNotes = '';
   const [isSubmitting, setIsSubmitting] = React.useState(false);
 
   const priceStr = place.priceLevel ? '$'.repeat(place.priceLevel) : null;
@@ -194,7 +197,7 @@ export const ScoutPlaceModal = ({
       {/* Hero Image */}
       <div className="scout-modal__hero">
         {heroSrc && failedHero !== heroSrc ? (
-          <img src={heroSrc} alt={place.name} onError={() => setFailedHero(heroSrc)} />
+          <img src={heroSrc} alt={place.illustrative?'Illustrative food photo':place.name} onError={() => setFailedHero(heroSrc)} />
         ) : (
           <span className="scout-modal__noimg" aria-hidden="true"><Utensils size={40} /></span>
         )}
@@ -231,7 +234,7 @@ export const ScoutPlaceModal = ({
                 )}
                 {priceStr && <span>· {priceStr}</span>}
               </div>
-              <div className="scout-modal__cat">{place.cat}</div>
+              <div className="scout-modal__cat">{place.cat}{place.illustrative && ' · Illustrative photo'}</div>
               {!!visits && (
                 <span className="scout-modal__visits">
                   <Footprints size={13} aria-hidden="true" /> {visits.toLocaleString()} {visits === 1 ? 'visit' : 'visits'} on FUZO
@@ -332,6 +335,7 @@ export const ScoutPlaceModal = ({
 
         {/* Tab Content */}
         <div className="scout-modal__content">
+          {branch && <BranchCommunity id={rawPlace.id} tab={modalTab} changed={onDirectoryChange}/>}
           {/* OVERVIEW */}
           {modalTab === 'overview' && (
             <>
@@ -445,7 +449,7 @@ export const ScoutPlaceModal = ({
                   ))}
                 </div>
               ) : (
-                <div className="scout-modal__empty-photos">No photos available.</div>
+                !branch && <div className="scout-modal__empty-photos">No photos available.</div>
               )}
 
               {(place.menuLink || place.website) && (
@@ -465,7 +469,7 @@ export const ScoutPlaceModal = ({
           )}
 
           {/* REVIEWS */}
-          {modalTab === 'reviews' && (
+          {!branch && modalTab === 'reviews' && (
             <>
               <div className="scout-modal__rating-summary">
                 <div className="scout-modal__rating-big">{place.rating}</div>

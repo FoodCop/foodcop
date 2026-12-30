@@ -5,16 +5,18 @@ import type { ScoutPlace } from '@/types/scout';
 // its card photo: Google's "G" for places from Google, the FUZO mark for
 // places created on FUZO (restaurant accounts, community pins).
 
-export type PlaceOrigin = 'google' | 'fuzo';
+export type PlaceOrigin = 'nearby' | 'google' | 'fuzo';
 
 /** Saved places can be either - one with a Google place id came from Google. */
-export function placeOrigin(place: Pick<ScoutPlace, 'markerSource' | 'placeId'>): PlaceOrigin {
+export function placeOrigin(place: Pick<ScoutPlace, 'markerSource' | 'placeId' | 'id'>): PlaceOrigin {
+  if (place.markerSource === 'nearby' || place.id.startsWith('geoapify:')) return 'nearby';
   if (place.markerSource === 'fuzo') return 'fuzo';
   if (place.markerSource === 'saved') return isGooglePlaceId(place.placeId) ? 'google' : 'fuzo';
   return 'google';
 }
 
 export function SourceBadge({ origin, className = '' }: { origin: PlaceOrigin; className?: string }) {
+  if (origin === 'nearby') return <span className={`scout-source-badge ${className}`} aria-label="Nearby" title="Nearby"><svg viewBox="0 0 24 24" width="16" height="16" fill="#3979ab"><path d="M12 23S4 15 4 9a8 8 0 1 1 16 0c0 6-8 14-8 14M12 6a3 3 0 1 0 0 6 3 3 0 1 0 0-6" fillRule="evenodd"/></svg></span>;
   const label = origin === 'google' ? 'From Google' : 'On FUZO';
   return (
     <span className={`scout-source-badge scout-source-badge--${origin} ${className}`.trim()} role="img" aria-label={label} title={label}>

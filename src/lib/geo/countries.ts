@@ -1,8 +1,7 @@
 // Countries for the dashboard's "Explore countries" row: ISO code, name and
 // its best-known food city (usually the capital - e.g. Istanbul, Dubai, New
 // York are used instead); Scout opens on that city when you tap the country. Ordered by distance from the user at request time, so the list
-// only needs to be broad, not ranked. Photos come from Google Places
-// (/api/places/countries), not from here.
+// only needs to be broad, not ranked.
 
 export type CountryEntry = { code: string; name: string; city: string; lat: number; lng: number };
 

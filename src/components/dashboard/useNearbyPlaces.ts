@@ -1,25 +1,31 @@
 'use client';
 
+import {compareDiscovery,rankRestaurant,type DiscoveryTaste} from '@/lib/recommendation/restaurantRanking';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { createClient } from '@/lib/supabase/client';
 import { getNearbyRestaurants, type NearbyRestaurant } from '@/lib/services/recommendationService';
 import { RestaurantService, type FuzoRestaurantLink } from '@/lib/services/restaurantService';
 import { getOpenStatus, type OpenStatus } from '@/lib/restaurant/hours';
 import { directionsUrl, mapUrl } from '@/lib/maps/placeLinks';
-import { googleMessage } from '@/lib/google/limits';
+import { directoryImage, directoryPlaces, branchIndex } from '@/lib/services/restaurantDirectory';
+import { CommunityPlacesService } from '@/lib/services/communityPlacesService';
 
 // Restaurants for the dashboard rows: FUZO restaurant accounts (their own map
-// location) straight away, plus Google Places near the user once they ask
-// (showGoogle), because each Google search costs money. A FUZO restaurant opens
-// its FUZO profile; a plain Google place opens on Scout, centred with its popup.
+// location) straight away, plus Geoapify Places near the user once they ask
+// (showNearby), because each Geoapify search costs money. A FUZO restaurant opens
+// its FUZO profile; a plain Geoapify place opens on Scout, centred with its popup.
 //
 // Location: the browser's GPS if allowed, otherwise the user's saved home
 // area (Settings > Profile), otherwise "unavailable" with a way to fix it.
 
 export type DashPlace = {
   key: string;
+  cuisines:string[];
+  reviews:number;
   name: string;
   image?: string;
+  illustrative?: boolean;
+  directoryStatus?: OpenStatus|null;
   rating: number | null;
   distanceMeters: number;
   vicinity: string;
@@ -71,7 +77,7 @@ function writePicked(v: { lat: number; lng: number; label?: string } | null) {
 
 type Options = {
   enabled: boolean;
-  topCuisine?: string;
+  taste: DiscoveryTaste;
   radiusKm: number;
   hiddenGems: boolean;
   luxury?: number;
@@ -80,7 +86,7 @@ type Options = {
 /** Open the place on FUZO's own map (Scout), centred with its popup open. */
 const scoutUrl = (p: NearbyRestaurant) => {
   const q = new URLSearchParams({ name: p.name });
-  if (p.placeId) q.set('place', p.placeId);
+  q.set('listing',p.listingId);
   if (typeof p.lat === 'number' && typeof p.lng === 'number') {
     q.set('lat', String(p.lat));
     q.set('lng', String(p.lng));
@@ -104,7 +110,7 @@ async function homeCoords(): Promise<{ lat: number; lng: number } | null> {
   return typeof data?.lat === 'number' && typeof data?.lng === 'number' ? { lat: data.lat, lng: data.lng } : null;
 }
 
-export function useNearbyPlaces({ enabled, topCuisine, radiusKm, hiddenGems, luxury }: Options) {
+export function useNearbyPlaces({ enabled, taste, radiusKm, hiddenGems, luxury }: Options) {
   const [loc, setLoc] = useState<LocationState>({ status: 'locating' });
   const [places, setPlaces] = useState<DashPlace[] | null>(null);
 
@@ -162,15 +168,15 @@ export function useNearbyPlaces({ enabled, topCuisine, radiusKm, hiddenGems, lux
     // Locate once when ready - re-prompting on every render would be hostile.
   }, [enabled, locate]);
 
-  // Google results: the location they were asked for, so a new location goes back to FUZO only.
+  // Geoapify results: the location they were asked for, so a new location goes back to FUZO only.
   const hereKey = loc.status === 'ready' ? `${loc.lat},${loc.lng}` : '';
   const [askedFor, setAskedFor] = useState<string | null>(null);
-  const googleOn = askedFor !== null && askedFor === hereKey;
-  const [googleError, setGoogleError] = useState<string | null>(null);
-  const [googleLoading, setGoogleLoading] = useState(false);
-  const showGoogle = useCallback(() => {
-    setGoogleError(null);
-    setGoogleLoading(true);
+  const nearbyOn = askedFor !== null && askedFor === hereKey;
+  const [nearbyError, setNearbyError] = useState<string | null>(null);
+  const [nearbyLoading, setNearbyLoading] = useState(false);
+  const showNearby = useCallback(() => {
+    setNearbyError(null);
+    setNearbyLoading(true);
     setAskedFor(hereKey);
   }, [hereKey]);
 
@@ -180,91 +186,81 @@ export function useNearbyPlaces({ enabled, topCuisine, radiusKm, hiddenGems, lux
     let cancelled = false;
     const here = { lat: loc.lat, lng: loc.lng };
     (async () => {
-      const [answer, fuzoArea] = await Promise.all([
-        googleOn ? getNearbyRestaurants(here.lat, here.lng, topCuisine, { radiusKm, hiddenGems, luxury }) : Promise.resolve({ restaurants: [] as NearbyRestaurant[], error: undefined, code: undefined }),
+      const [answer, fuzoArea, community, directory] = await Promise.all([
+        nearbyOn ? getNearbyRestaurants(here.lat, here.lng, undefined, { radiusKm, hiddenGems, luxury }) : Promise.resolve({ restaurants: [] as NearbyRestaurant[], error: undefined, code: undefined }),
         RestaurantService.listInArea(here, radiusKm * 1000),
+        CommunityPlacesService.listInArea(here,radiusKm*1000),
+        directoryPlaces(here,radiusKm*1000),
       ]);
-      const google = answer.restaurants;
-      const googleIds = google.map((g) => g.placeId).filter(Boolean);
-      const linked = await RestaurantService.findByPlaceIds(googleIds);
       if (cancelled) return;
-      if (googleOn) {
-        setGoogleLoading(false);
+      if (nearbyOn) {
+        setNearbyLoading(false);
         if (answer.error) {
-          setGoogleError(googleMessage(answer.code, "We couldn't load more places. Please try again."));
+          setNearbyError(answer.error);
           setAskedFor(null); // lets them try again
         }
       }
 
-      // place_id -> FUZO restaurant (from either lookup)
-      const byPlace = new Map<string, FuzoRestaurantLink>();
-      (fuzoArea.data ?? []).forEach((r) => r.placeId && byPlace.set(r.placeId, r));
-      (linked.data ?? new Map()).forEach((r, id) => byPlace.set(id, r));
-
-      const cuisineMatch = (r: FuzoRestaurantLink) =>
-        !!topCuisine && r.cuisines.some((c) => c.toLowerCase().includes(topCuisine.toLowerCase()));
-
-      const fromFuzo = (r: FuzoRestaurantLink, g?: NearbyRestaurant): DashPlace => ({
-        key: `fuzo-${r.restaurantId}`,
+      const fromFuzo = (r: FuzoRestaurantLink): DashPlace => ({
+        key: `fuzo-rest-${r.restaurantId}`, cuisines:r.cuisines,reviews:r.reviewCount,
         name: r.name,
-        image: r.bannerUrl || g?.image || r.avatarUrl || undefined,
-        rating: r.reviewCount > 0 ? r.average : g?.rating ?? null,
-        distanceMeters: g?.distanceMeters ?? (r.lat != null && r.lng != null ? haversine(here, { lat: r.lat, lng: r.lng }) : Infinity),
-        vicinity: r.address || g?.vicinity || r.cuisines.join(' · '),
-        matchesTaste: g?.matchesTaste ?? cuisineMatch(r),
+        image: r.bannerUrl || r.avatarUrl || undefined,
+        rating: r.reviewCount > 0 ? r.average : null,
+        distanceMeters: (r.lat != null && r.lng != null ? haversine(here, { lat: r.lat, lng: r.lng }) : Infinity),
+        vicinity: r.address || r.cuisines.join(' · '),
+        matchesTaste:false,
         href:
-          mapUrl({ name: r.name, placeId: r.placeId ?? g?.placeId, lat: r.lat ?? g?.lat, lng: r.lng ?? g?.lng, restaurantId: r.restaurantId }) ??
+          mapUrl({ name: r.name, placeId: r.placeId ?? undefined, lat: r.lat, lng: r.lng, restaurantId: r.restaurantId }) ??
           `/profile/${r.restaurantId}`,
         external: false,
-        directionsHref: directionsUrl({ name: r.name, placeId: r.placeId ?? g?.placeId, lat: r.lat ?? g?.lat, lng: r.lng ?? g?.lng }),
+        directionsHref: directionsUrl({ name: r.name, placeId: r.placeId ?? undefined, lat: r.lat, lng: r.lng }),
         fuzo: { status: getOpenStatus(r.hours, r.timezone), offer: r.offerTitle, reviewCount: r.reviewCount },
       });
 
-      const merged: DashPlace[] = google.map((g) => {
-        const r = g.placeId ? byPlace.get(g.placeId) : undefined;
-        return r
-          ? fromFuzo(r, g)
-          : {
-              key: g.placeId || g.name,
-              name: g.name,
-              image: g.image,
-              rating: g.rating ?? null,
-              distanceMeters: g.distanceMeters,
-              vicinity: g.vicinity,
-              matchesTaste: g.matchesTaste,
-              href: scoutUrl(g),
-              external: false,
-              directionsHref: directionsUrl({ name: g.name, placeId: g.placeId, lat: g.lat, lng: g.lng }),
-            };
-      });
-      // FUZO restaurants Google didn't return (or that aren't on Google at all).
-      const seen = new Set(merged.map((p) => p.key));
-      (fuzoArea.data ?? []).forEach((r) => {
-        const p = fromFuzo(r);
-        if (!seen.has(p.key) && Number.isFinite(p.distanceMeters)) merged.push(p);
-      });
+      const duplicate=branchIndex();
+      directory.forEach(duplicate);
+      const local=(fuzoArea.data??[]).filter(r=>r.lat!=null && r.lng!=null &&
+        !duplicate({name:r.name,lat:r.lat,lng:r.lng,address:r.address}));
+      const merged=local.map(fromFuzo).filter(p=>p.distanceMeters<=radiusKm*1000);
+      const byId=new Map(directory.map(p=>[p.id,p]));
+      const listings = [...directory,...community.map(p=>({...p,id:'community-'+p.id}))];
+      const cuisines=new Map(listings.map(p=>[p.id,p.cuisines]));
+      const candidates: NearbyRestaurant[] = listings.map(p=>({
+        listingId:p.id,name:p.name,lat:p.lat,lng:p.lng,vicinity:p.address || '',
+        distanceMeters:haversine(here,p),
+        matchesTaste:false,
+      })).filter(p=>p.distanceMeters<=radiusKm*1000);
+      for (const g of [...candidates,...answer.restaurants]) {
+        if (g.lat == null || g.lng == null) continue;
+        const point = {lat:g.lat,lng:g.lng};
+        const candidate = {...point,name:g.name,address:g.vicinity};
+        const entry=byId.get(g.listingId);
+        if(!entry && duplicate(candidate))continue;
+        merged.push({
+          cuisines:cuisines.get(g.listingId)??[],reviews:entry?.review_count??0,
+          key:g.listingId,name:g.name,image:entry?directoryImage(entry):g.image,
+          illustrative:entry && !entry.photos.length,
+          directoryStatus:entry && getOpenStatus(entry.hours,'America/Toronto'),rating:entry?.rating ?? g.rating ?? null,
+          distanceMeters:g.distanceMeters,vicinity:g.vicinity,matchesTaste:g.matchesTaste,
+          href:scoutUrl(g),external:false,directionsHref:directionsUrl({name:g.name,...point}),
+        });
+      }
 
       setPlaces(merged);
     })();
     return () => {
       cancelled = true;
     };
-  }, [loc, topCuisine, radiusKm, hiddenGems, luxury, googleOn]);
+  }, [loc, radiusKm, hiddenGems, luxury, nearbyOn]);
 
-  // Two lenses on the same places: on FUZO + taste match first, and closest first.
-  const recommended = useMemo(
-    () =>
-      places
-        ? [...places].sort(
-            (a, b) =>
-              Number(!!b.fuzo) - Number(!!a.fuzo) ||
-              Number(b.matchesTaste) - Number(a.matchesTaste) ||
-              (b.rating ?? 0) - (a.rating ?? 0),
-          )
-        : null,
-    [places],
-  );
+  const recommended=useMemo(()=>places?.map(p=>({
+    ...p,id:p.key,...rankRestaurant({
+      ...p,id:p.key,open:(p.fuzo?.status??p.directoryStatus)?.isOpen,
+    },taste),
+  })).sort(compareDiscovery)??null,[places,taste]);
+  const trending=useMemo(()=>recommended?.filter(p=>p.momentum>0)
+    .sort((a,b)=>b.momentum-a.momentum || a.distanceMeters-b.distanceMeters || a.id.localeCompare(b.id))??[],[recommended]);
   const nearest = useMemo(() => (places ? [...places].sort((a, b) => a.distanceMeters - b.distanceMeters) : null), [places]);
 
-  return { loc, recommended, nearest, retryGps, setPickedLocation, chooseHomeArea, googleOn, googleLoading, googleError, showGoogle };
+  return { loc, recommended, trending, nearest, retryGps, setPickedLocation, chooseHomeArea, nearbyOn, nearbyLoading, nearbyError, showNearby };
 }

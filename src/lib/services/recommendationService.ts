@@ -18,7 +18,7 @@
 
 import { createClient } from '@/lib/supabase/client';
 import { fetchCuratedRecipes } from '@/lib/recipes/curatedRecipes';
-import { PlacesService } from '@/lib/services/placesService';
+import { searchListings } from '@/lib/services/placesService';
 import { YouTubeService } from '@/lib/services/youtubeService';
 import { getDistance } from '@/lib/scout/geometryUtils';
 import { FLAVOR_AXES, ZERO_FLAVOR, type CardTags, type FlavorVector, type FoodCardRecord } from '@/lib/types/foodCard';
@@ -50,7 +50,7 @@ export interface RecommendedRecipe {
 }
 
 export interface NearbyRestaurant {
-  placeId: string;
+  listingId: string;
   name: string;
   vicinity: string;
   rating?: number;
@@ -390,44 +390,23 @@ export async function getNearbyRestaurants(
   options?: { radiusKm?: number; hiddenGems?: boolean; luxury?: number },
 ): Promise<{ restaurants: NearbyRestaurant[]; error?: string; code?: string }> {
   const radiusMeters = (options?.radiusKm ?? 5) * 1000;
-  const result = await PlacesService.searchNearby(lat, lng, radiusMeters);
-  if (!result.success) return { restaurants: [], error: result.error, code: result.code };
-  if (!result.data?.results?.length) return { restaurants: [] };
-
+  const {places,error} = await searchListings({lat,lng},radiusMeters);
+  if (error) return {restaurants:[],error};
   const cuisineLower = topCuisine?.toLowerCase();
+  const restaurants: NearbyRestaurant[] = places.map(place=>({
+    listingId: place.id,
+    name: place.name,
+    vicinity: place.address,
+    distanceMeters: getDistance({lat,lng},place),
+    matchesTaste: !!cuisineLower && place.name.toLowerCase().includes(cuisineLower),
+    lat: place.lat,
+    lng: place.lng,
+  }));
 
-  const restaurants = result.data.results.map((place) => {
-    const placeLat = place.geometry?.location?.lat;
-    const placeLng = place.geometry?.location?.lng;
-    const distanceMeters =
-      placeLat != null && placeLng != null ? getDistance({ lat, lng }, { lat: placeLat, lng: placeLng }) : Infinity;
-    const haystack = `${place.name} ${place.vicinity || ''}`.toLowerCase();
-
-    return {
-      placeId: place.place_id || place.id || '',
-      name: place.name,
-      vicinity: place.vicinity || place.formatted_address || '',
-      rating: place.rating,
-      reviews: place.user_ratings_total,
-      priceLevel: place.price_level,
-      distanceMeters,
-      matchesTaste: !!cuisineLower && haystack.includes(cuisineLower),
-      lat: typeof placeLat === 'number' ? placeLat : undefined,
-      lng: typeof placeLng === 'number' ? placeLng : undefined,
-    };
-  });
-
-  // Show Hidden Gems (Settings' "Discovery & Matching" section): a soft
-  // re-sort toward fewer-reviews spots first, using Google Places' own real
-  // review-count field - not a hard filter, so a sparse area doesn't end up
-  // empty. Off (or no review-count data) keeps the original rating-first sort.
   const baseCompare = options?.hiddenGems
     ? (a: NearbyRestaurant, b: NearbyRestaurant) => (a.reviews ?? 0) - (b.reviews ?? 0)
     : (a: NearbyRestaurant, b: NearbyRestaurant) => (b.rating ?? 0) - (a.rating ?? 0);
 
-  // Food DNA quiz's Luxury axis: a secondary bias (not a hard filter) toward
-  // higher/lower Google price_level (0-4, already real), same threshold/
-  // no-op-when-absent convention as getFeedCards' Health/Luxury bias above.
   const luxury = options?.luxury;
   if (luxury === undefined) return { restaurants: restaurants.sort(baseCompare) };
 

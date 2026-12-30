@@ -20,7 +20,7 @@ export function Rail({
   children,
 }: {
   title: string;
-  sub?: string;
+  sub?: ReactNode;
   link?: { href: string; label: string };
   wide?: boolean;
   /** Image URL per card, in the same order as the cards - used for the "See all" stack. */

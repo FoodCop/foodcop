@@ -5,14 +5,15 @@
  *
  * - add(): the database refuses a place when a FUZO restaurant or another
  *   community place with a similar name is within ~150 m.
- * - findDuplicates(): the same check plus Google's places there, so the
+ * - findDuplicates(): the same check plus nearby listings there, so the
  *   form can point the user to the existing place before they post.
  * - vote(): once per person, "Yes, it's real" or "Not real". At 100 votes a
  *   2/3 majority verifies or removes the place.
  */
 
 import { createClient } from '@/lib/supabase/client';
-import { PlacesService } from '@/lib/services/placesService';
+import { directoryPlaces } from './restaurantDirectory';
+import { searchListings } from '@/lib/services/placesService';
 import type { ServiceResult } from '@/lib/types/serviceResult';
 
 export const PLACE_CATEGORIES = ['Restaurant', 'Café', 'Street food', 'Bakery', 'Dessert', 'Bar', 'Food truck', 'Dhaba', 'Other'] as const;
@@ -72,8 +73,8 @@ export const emptyNewPlace = (): NewPlaceFields => ({
 
 /** An existing place the new one would duplicate. */
 export interface PlaceDuplicate {
-  kind: 'restaurant' | 'community' | 'google';
-  /** FUZO restaurant / community place id (not for Google). */
+  kind: 'restaurant' | 'community' | 'nearby';
+  /** FUZO, community or namespaced nearby listing ID. */
   id?: string;
   name: string;
   lat: number;
@@ -161,25 +162,25 @@ const REASONS: Record<string, string> = {
 
 export const CommunityPlacesService = {
   /**
-   * Places on FUZO or Google with a similar name within ~150 m. FUZO's check
-   * is the same one add() enforces; Google's is checked here.
+   * Places on FUZO or Geoapify with a similar name within ~150 m. FUZO's check
+   * is the same one add() enforces; external matches are checked here.
    */
   async findDuplicates(name: string, lat: number, lng: number): Promise<PlaceDuplicate[]> {
     if (nameKey(name).length < 2) return [];
     const supabase = createClient();
-    const [fuzo, google] = await Promise.all([
+    const [fuzo, directory] = await Promise.all([
       supabase
         ? supabase.rpc('find_place_duplicates', { p_name: name, p_lat: lat, p_lng: lng }).then(({ data }) => (data ?? []) as Array<{ kind: 'restaurant' | 'community'; id: string; name: string; lat: number; lng: number; place_id: string | null }>)
         : Promise.resolve([]),
-      PlacesService.searchNearby(lat, lng, 150).then((res) => res.data?.results ?? []).catch(() => []),
+      directoryPlaces({lat,lng},150),
     ]);
     const out: PlaceDuplicate[] = fuzo.map((d) => ({ kind: d.kind, id: d.id, name: d.name, lat: Number(d.lat), lng: Number(d.lng), placeId: d.place_id }));
-    for (const g of google) {
-      const gl = g.geometry?.location;
-      if (!g.name || typeof gl?.lat !== 'number' || typeof gl?.lng !== 'number') continue;
-      if (!namesMatch(name, g.name) || metersBetween({ lat, lng }, { lat: gl.lat, lng: gl.lng }) > 150) continue;
-      if (g.place_id && out.some((o) => o.placeId === g.place_id)) continue;
-      out.push({ kind: 'google', name: g.name, lat: gl.lat, lng: gl.lng, placeId: g.place_id ?? null, address: g.formatted_address || g.vicinity || null });
+    const local = directory.filter(p=>namesMatch(name,p.name));
+    const nearby = local.length || out.length ? {places:local} : await searchListings({lat,lng},150);
+    for (const listing of nearby.places) {
+      if (!namesMatch(name, listing.name) || metersBetween({lat,lng},listing)>150) continue;
+      if (out.some(p=>namesMatch(p.name,listing.name) && metersBetween(p,listing)<50)) continue;
+      out.push({kind:'nearby', ...listing});
     }
     return out.slice(0, 5);
   },
@@ -190,9 +191,8 @@ export const CommunityPlacesService = {
     if (!supabase) return { success: false, error: 'Supabase is not configured' };
     if (fields.lat == null || fields.lng == null) return { success: false, error: REASONS.location };
 
-    // Google first (the database can't ask Google).
-    const google = (await this.findDuplicates(fields.name, fields.lat, fields.lng)).find((d) => d.kind === 'google');
-    if (google) return { success: false, error: `${google.name} is already on the map.`, duplicate: google };
+    const match = (await this.findDuplicates(fields.name,fields.lat,fields.lng)).find(d=>d.kind==='nearby');
+    if (match) return {success:false,error:match.name+' is already on the map.',duplicate:match};
 
     const { data, error } = await supabase.rpc('add_community_place', {
       p_name: fields.name,

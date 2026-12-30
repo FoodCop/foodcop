@@ -2,8 +2,7 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { aiAvailable, aiFill, imageFrame, videoFrames, type AiFill, type AiTask } from '@/lib/ai/aiFillClient';
-import { PlacesService } from '@/lib/services/placesService';
-import { RestaurantService } from '@/lib/services/restaurantService';
+import { searchPostPlaces } from '@/lib/services/postPlaces';
 import type { PostPlace } from '@/lib/services/postService';
 import type { TourStop } from '@/lib/types/foodCard';
 import type { PostFields } from './types';
@@ -49,18 +48,8 @@ const getPosition = () =>
 /** The best real place for a name the AI read (sign, menu, caption). */
 async function findPlace(name: string, near: { lat: number; lng: number } | null): Promise<PostPlace | null> {
   if (!name.trim()) return null;
-  const res = await PlacesService.searchByText(name, near?.lat ?? 0, near?.lng ?? 0, near ? 30000 : 50000);
-  const r = res.data?.results?.[0];
-  const lat = r?.geometry?.location?.lat;
-  const lng = r?.geometry?.location?.lng;
-  if (!r || typeof lat !== 'number' || typeof lng !== 'number') return null;
-  const place: PostPlace = { placeId: r.place_id ?? null, name: r.name, address: r.formatted_address || r.vicinity || null, lat, lng };
-  if (place.placeId) {
-    const link = await RestaurantService.findByPlaceIds([place.placeId]);
-    const fuzo = link.success ? link.data?.get(place.placeId) : undefined;
-    if (fuzo) return { ...place, restaurantId: fuzo.restaurantId, name: fuzo.name || place.name };
-  }
-  return place;
+  const {places} = await searchPostPlaces(near,30000,name.trim());
+  return places[0] ?? null;
 }
 
 /** What to fill from the AI's answer - only fields that are empty now. */
@@ -120,8 +109,8 @@ async function buildPatch(task: AiTask, fill: AiFill, f: PostFields): Promise<{ 
       const stops: TourStop[] = [];
       for (const s of fill.tour.stops.slice(0, 10)) {
         const place = s.placeName ? await findPlace(s.placeName, near) : null;
-        if (!place || stops.some((x) => x.placeId && x.placeId === place.placeId)) continue;
-        stops.push({ name: place.name || s.placeName, address: place.address ?? null, lat: place.lat, lng: place.lng, placeId: place.placeId ?? null, restaurantId: place.restaurantId ?? null, communityPlaceId: null, dish: s.dish || null });
+        if (!place || stops.some((x) => x.lat === place.lat && x.lng === place.lng)) continue;
+        stops.push({ name: place.name || s.placeName, address: place.address ?? null, lat: place.lat, lng: place.lng, placeId: place.placeId ?? null, restaurantId: place.restaurantId ?? null, communityPlaceId: place.communityPlaceId ?? null, dish: s.dish || null });
         near = { lat: place.lat, lng: place.lng };
       }
       if (stops.length) {

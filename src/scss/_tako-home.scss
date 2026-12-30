@@ -141,3 +141,13 @@ html[data-theme='dark'] .fz-tako-more {
 }
 
 html[data-theme='dark'] .tako-squirrel__orbit { border-color: rgba($fuzo-yellow, 0.3); }
+
+// Keep the restaurant sorting control reachable even with long cuisine lists.
+.fz-tako-more .fz-dash-rail__head:has(.fz-dash-rail__sub button) {
+  .fz-dash-rail__sub { white-space: normal; }
+  @media (max-width: 650px) {
+    flex-wrap: wrap;
+    .fz-dash-rail__heading { width: 100%; }
+    .fz-dash-rail__actions { margin-left: auto; }
+  }
+}
